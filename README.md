@@ -173,6 +173,7 @@ FROM "hs5://test/train_services.parquet"
 
 If `REDIS_PORT` is set, a bucket named `redis` (configurable) can be accessed via Redis RESP2/RESP3 protocol on that port. As credentials use the same as if you would access it via S3 (`AUTH <access key> <secret key>`).
 The main reason to use this is that it allows for durable storage of large objects via Redis protocol.
+For higher write throughput you can run HS5 in [manual commit mode](#manual-commit-mode). Durability is then comparable to Redis with persistence enabled: a hard crash can lose writes from the last `COMMIT_AFTER_MS` (default 30s; Redis AOF with `appendfsync everysec` loses ~1s, default RDB snapshots can lose minutes).
 
 ## RabbitMQ API #
 
