@@ -7,6 +7,81 @@ title: Changelog
 
 Release notes for all HS5 releases. Binaries are available on the [GitHub releases page](https://github.com/uroni/hs5/releases).
 
+## 1.6.0
+
+*Released 2026-12-09* · [GitHub release](https://github.com/uroni/hs5/releases/tag/1.6.0)
+
+{% raw %}
+### New features
+
+ * [Post S3 changes as S3 event notifications to AMQP queues (POST_S3_CHANGES_TO_AMQP_QUEUES config and env setting)](https://github.com/uroni/hs5/commit/1b1057c984ca90dba120a24a10eb06e508167bef)
+ * POST (browser form) upload improvements:
+   * [Verify signed POST policies (SigV4/SigV2 signature, expiration and conditions) and honor success_action_status](https://github.com/uroni/hs5/commit/406fdb741dee3f9b6ec022a238e388998dc1fb62)
+   * [Support success_action_redirect](https://github.com/uroni/hs5/commit/f29e9b78335f4330b1cd78cf18b6fb57a88c838d)
+   * [Store x-amz-meta-* fields as user metadata](https://github.com/uroni/hs5/commit/71a579e23df1766006f34a57383d46e59a7cc7a0)
+   * [Verify x-amz-checksum-* fields](https://github.com/uroni/hs5/commit/40112bda6b56b0300b0a57e4d62c95bb944c708c)
+
+### Changes
+
+ * [Fail startup on invalid initial bucket names](https://github.com/uroni/hs5/commit/c7ff8f312e97f0dbd6e0f71b486f99a649a03261)
+ * [Log why a bucket name is invalid](https://github.com/uroni/hs5/commit/24137daed080a216e92a2afb99d8537b4fab2d14)
+
+### Bug fixes
+
+ * [Fix remove_extent_end freeing unaligned ranges](https://github.com/uroni/hs5/commit/d8aff72a4fe74ed5e9b3c517daae1f0a63f79ec4)
+ * [Wait for commit item refs to drain in stop checks](https://github.com/uroni/hs5/commit/ec2db0d698fcbc94e57fc91519059fa4c4498852)
+ * [Free reserved space when a POST upload fails mid-file](https://github.com/uroni/hs5/commit/406fdb741dee3f9b6ec022a238e388998dc1fb62)
+
+**Full Changelog**: https://github.com/uroni/hs5/compare/1.5.0...1.6.0
+{% endraw %}
+
+## 1.5.0
+
+*Released 2026-11-24* · [GitHub release](https://github.com/uroni/hs5/releases/tag/1.5.0)
+
+{% raw %}
+### New features
+
+ * [Add Redis protocol server](https://github.com/uroni/hs5/commit/60e8330186f6afa7bfc3e80e44ad2c3490cc5e75)
+ * [Add AMQP 0-9-1 (RabbitMQ compatible) server](https://github.com/uroni/hs5/commit/122ea9498556f51940ae45aeb7602fdf7262cca0)
+ * [Add ListParts](https://github.com/uroni/hs5/commit/864acf04188a27fc5a2527d022c747ad56ab3735)
+ * [Add WAL_COMMIT_SYNC option](https://github.com/uroni/hs5/commit/3e7d07f387a9cd6a5feae98d732244a1f2d8a0e1)
+ * [Make commit deferral configurable, default 10ms](https://github.com/uroni/hs5/commit/2721c5718188433f1d19d2ea1af18bcb2363f18f)
+
+### Changes
+
+ * [Merge uncommitted items into listings instead of list commits (removes MANUAL_COMMIT_LIST_CONSISTENT option)](https://github.com/uroni/hs5/commit/c6fa9def2b54683d09d972825729e977c609cdad)
+ * [Use constant-time comparison for S3 signatures](https://github.com/uroni/hs5/commit/c16f4036d70f8553ff1fafe529ffdad1d69bfc8b)
+ * [Preallocate data file in a separate thread](https://github.com/uroni/hs5/commit/175b0e31e2c21e72ab4bdb29c3a80031a7e0eb17)
+ * [Decrease copy object buffer size](https://github.com/uroni/hs5/commit/32a96f9cba24b8fbee5f85409b90aa5fa3386e82)
+ * [Store multipart upload checksum type as varint](https://github.com/uroni/hs5/commit/2a27239bdf73b0e586c2bdcfb226c2a57d622632)
+ * Performance improvements:
+   * [Speed up tracking of uncommitted keys for listings](https://github.com/uroni/hs5/commit/e686c566394c5f0b1a0fd80eb09051582ddb656d)
+   * [Use written values for listing overlay instead of reading them back](https://github.com/uroni/hs5/commit/81677c6dbce20c312e929495a8d2e3f295e564ba)
+   * [Cache thread id instead of calling gettid() per item](https://github.com/uroni/hs5/commit/a3b599deee339d00f8af1695b20b17307a107a7b)
+
+### Bug fixes
+
+ * [Fix WAL recovery of data written after the last commit](https://github.com/uroni/hs5/commit/91d1cab3ac4464417459f16c9e0c5613dab4ab31)
+ * [Commit pending modifications on shutdown with manual commit](https://github.com/uroni/hs5/commit/ac1ef9e6dffc02ddef8cd91592966eb2612a6512)
+ * [Shard reading items, fix read racing with extent free](https://github.com/uroni/hs5/commit/55f77c7673cfed64541db3680fb5a3ea243da7bb)
+ * [Don't add reading item for missing key in unsynced read](https://github.com/uroni/hs5/commit/be60285af6b7cd72765981a80638e14bc7cb6001)
+ * Listing fixes:
+   * [Fix listing with marker sorting before prefix](https://github.com/uroni/hs5/commit/abd469a5ea3e92483c7c8310679849e29f545c3e)
+   * [Set needs_wal_file_reset before notifying committers (listing directly after a commit could skip the listing commit)](https://github.com/uroni/hs5/commit/6264f09a9b0ccbbac6a016d2e714999dd182e85a)
+   * [Don't defer list commits (listing commit could finish without committing the index)](https://github.com/uroni/hs5/commit/1f9263669e120c1c1b52ea5a6803c16e31bde76e)
+ * Multipart upload fixes:
+   * [Fix addPartExt with out of order and repeated part uploads](https://github.com/uroni/hs5/commit/c7040a554b596669c0122651efb340197923dc94)
+   * [Commit created multipart uploads so they are listed by ListMultipartUploads](https://github.com/uroni/hs5/commit/6c495f587e5c771539f970101460c9d13ea96d7d)
+ * [Don't send a body with HEAD error responses](https://github.com/uroni/hs5/commit/1a1f8bc5e69fb1e201cd3d63fe321448a537d48f)
+ * [Return 400 for invalid checksum trailers](https://github.com/uroni/hs5/commit/01ae4cce4e48f0e1eb65677e7b87a736b403acee)
+ * Shutdown fixes:
+   * [Stop server via SIGTERM so HTTPServer::stop() runs on the main event base](https://github.com/uroni/hs5/commit/ea57fda402f44b7193f79adc8f801886be7080b9)
+   * [Send stop SIGTERM to the server main thread via pthread_kill](https://github.com/uroni/hs5/commit/4c281408bd3b1ecc7444f4a56de36a35315a033e)
+
+**Full Changelog**: https://github.com/uroni/hs5/compare/1.4.0...1.5.0
+{% endraw %}
+
 ## 1.4.0
 
 *Released 2026-11-08* · [GitHub release](https://github.com/uroni/hs5/releases/tag/1.4.0)
