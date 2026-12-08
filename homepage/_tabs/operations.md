@@ -60,7 +60,7 @@ are also accepted. Operations not listed here are not supported.
 | `CopyObject` | `PUT /{bucket}/{key}` with `x-amz-copy-source` | Supports `x-amz-metadata-directive` and `x-amz-copy-source-if-*` conditions. Maximum source size 5 GiB. |
 | `DeleteObject` | `DELETE /{bucket}/{key}` | Supports `versionId` and `x-amz-bypass-governance-retention`. |
 | `DeleteObjects` | `POST /{bucket}?delete` | At most 1000 keys per request. |
-| `PostObject` | `POST /{bucket}` (HTML form) | Browser-based uploads with POST policy. |
+| `PostObject` | `POST /{bucket}` (HTML form) | Browser-based uploads with a signed POST policy (`AWS4-HMAC-SHA256` or signature v2), or without a policy to public writable buckets. Supports `eq`, `starts-with` and `content-length-range` conditions, `Content-Type` and `success_action_status` (default 204). |
 | `PutObjectLegalHold` | `PUT /{bucket}/{key}?legal-hold` | |
 | `PutObjectRetention` | `PUT /{bucket}/{key}?retention` | Supports `x-amz-bypass-governance-retention`. |
 {: .ops-table }

@@ -13,6 +13,7 @@ from typing import AnyStr, Optional, Union
 from unittest.mock import patch
 from uuid import uuid4
 import boto3
+import botocore.config
 from botocore.exceptions import ClientError
 import os
 from hs5_api.models.set_bucket_public_params import SetBucketPublicParams
@@ -36,6 +37,9 @@ import io
 import itertools
 import requests
 import hashlib
+import http.client
+import socket
+from urllib.parse import urlsplit
 from hs5_commit import Hs5Commit, Hs5RestartError
 from awsgosdktest import UploadAwsSdkGo, goawssdk_test_fixture
 from miniosdktest import UploadMinioGo, miniosdk_test_fixture
@@ -5344,7 +5348,393 @@ def test_post_form_upload_missing_key(hs5: Hs5Runner):
 
     with pytest.raises(ClientError) as e:
         s3_client.head_object(Bucket=hs5.testbucketname(), Key="upload.txt")
-    assert e.value.response["Error"]["Code"] == "404"
+    assert e.value.response.get("Error", {}).get("Code") == "404"
+
+
+def _post_upload(
+    url: str, fields: dict[str, str], key: str, data: bytes, content_type: str
+) -> requests.Response:
+    """Upload like a browser form: policy fields, then key, then the file as
+    the last field"""
+    form = dict(fields)
+    form["key"] = key
+    return requests.post(
+        url, data=form, files={"file": (key.rsplit("/", 1)[-1], data, content_type)}
+    )
+
+
+def test_post_form_upload_signed_policy(hs5: Hs5Runner):
+    """Presigned POST to a private bucket with a starts-with key condition. One
+    policy is used for several uploads, each with its own key"""
+    s3_client = hs5.get_s3_client()
+    bucket = hs5.testbucketname()
+
+    post = s3_client.generate_presigned_post(
+        Bucket=bucket,
+        Key="uploads/dir1/${filename}",
+        Conditions=[["content-length-range", 0, 4096]],
+        ExpiresIn=3600,
+    )
+    fields = post["fields"]
+    assert any(
+        cond == ["starts-with", "$key", "uploads/dir1/"]
+        for cond in json.loads(base64.b64decode(fields["policy"]))["conditions"]
+    )
+
+    uploads = {
+        "uploads/dir1/data.json": (b'{"status": "ok"}', "application/json"),
+        "uploads/dir1/sub/file.txt": (os.urandom(1000), "text/plain"),
+    }
+    for key, (data, content_type) in uploads.items():
+        response = _post_upload(post["url"], fields, key, data, content_type)
+        assert response.status_code == 204, response.text
+        assert response.headers["ETag"] == f'"{hashlib.md5(data).hexdigest()}"'
+
+    for key, (data, content_type) in uploads.items():
+        obj = s3_client.get_object(Bucket=bucket, Key=key)
+        assert obj["Body"].read() == data
+        assert obj["ContentType"] == content_type
+
+    # Key outside of the allowed prefix
+    response = _post_upload(
+        post["url"], fields, "uploads/dir2/data.json", b"x", "text/plain"
+    )
+    assert response.status_code == 403, response.text
+    assert "AccessDenied" in response.text
+
+    # File larger than content-length-range
+    response = _post_upload(
+        post["url"], fields, "uploads/dir1/big.bin", os.urandom(5000), "text/plain"
+    )
+    assert response.status_code == 400, response.text
+    assert "EntityTooLarge" in response.text
+
+    for key in ["uploads/dir2/data.json", "uploads/dir1/big.bin"]:
+        with pytest.raises(ClientError) as e:
+            s3_client.head_object(Bucket=bucket, Key=key)
+        assert e.value.response.get("Error", {}).get("Code") == "404"
+
+
+def test_post_form_upload_key_condition_filename(hs5: Hs5Runner):
+    """Conditions on the key are checked against the key after ${filename}
+    is replaced with the file name"""
+    s3_client = hs5.get_s3_client()
+    bucket = hs5.testbucketname()
+    post = s3_client.generate_presigned_post(Bucket=bucket, Key="foo${filename}")
+    assert ["starts-with", "$key", "foo"] in json.loads(
+        base64.b64decode(post["fields"]["policy"])
+    )["conditions"]
+
+    fields = {**post["fields"], "key": "${filename}"}
+    data = os.urandom(100)
+    response = requests.post(
+        post["url"], data=fields, files={"file": ("foo.txt", data)}
+    )
+    assert response.status_code == 204, response.text
+    assert s3_client.get_object(Bucket=bucket, Key="foo.txt")["Body"].read() == data
+
+    response = requests.post(
+        post["url"], data=fields, files={"file": ("bar.txt", data)}
+    )
+    assert response.status_code == 403, response.text
+    assert "Policy Condition failed" in response.text
+    with pytest.raises(ClientError) as e:
+        s3_client.head_object(Bucket=bucket, Key="bar.txt")
+    assert e.value.response.get("Error", {}).get("Code") == "404"
+
+
+def test_post_form_upload_signed_policy_rejected(hs5: Hs5Runner):
+    s3_client = hs5.get_s3_client()
+    bucket = hs5.testbucketname()
+
+    post = s3_client.generate_presigned_post(
+        Bucket=bucket,
+        Key="upload.bin",
+        Conditions=[["content-length-range", 10, 4096]],
+        ExpiresIn=3600,
+    )
+
+    def upload(
+        fields: dict[str, str], data: bytes = b"0123456789"
+    ) -> requests.Response:
+        return requests.post(
+            post["url"], data=fields, files={"file": ("upload.bin", data)}
+        )
+
+    # Without a policy the bucket is not (publicly) writable
+    response = upload({"key": "upload.bin"})
+    assert response.status_code == 403, response.text
+
+    # Wrong signature
+    response = upload({**post["fields"], "x-amz-signature": "0" * 64})
+    assert response.status_code == 403, response.text
+    assert "SignatureDoesNotMatch" in response.text
+
+    # Modified policy
+    policy = json.loads(base64.b64decode(post["fields"]["policy"]))
+    policy["conditions"].append(["starts-with", "$key", ""])
+    response = upload(
+        {
+            **post["fields"],
+            "policy": base64.b64encode(json.dumps(policy).encode()).decode(),
+        }
+    )
+    assert response.status_code == 403, response.text
+    assert "SignatureDoesNotMatch" in response.text
+
+    # Empty condition object
+    post_empty = s3_client.generate_presigned_post(
+        Bucket=bucket, Key="upload.bin", Conditions=[{}]
+    )
+    assert (
+        {} in json.loads(base64.b64decode(post_empty["fields"]["policy"]))["conditions"]
+    )
+    response = upload(post_empty["fields"])
+    assert response.status_code == 400, response.text
+    assert "InvalidPolicyDocument" in response.text
+
+    # Field not covered by the policy
+    response = upload({**post["fields"], "x-amz-meta-foo": "bar"})
+    assert response.status_code == 403, response.text
+    assert "Extra input fields" in response.text
+
+    # Signature v2 field in a signature v4 policy upload
+    response = upload({**post["fields"], "signature": "abc"})
+    assert response.status_code == 403, response.text
+    assert "Extra input fields: signature" in response.text
+
+    # ... unless it starts with x-ignore-
+    response = upload({**post["fields"], "x-ignore-foo": "bar"})
+    assert response.status_code == 204, response.text
+
+    # Smaller than content-length-range
+    response = upload(post["fields"], b"123")
+    assert response.status_code == 400, response.text
+    assert "EntityTooSmall" in response.text
+
+    # Expired policy
+    post_expired = s3_client.generate_presigned_post(
+        Bucket=bucket, Key="upload.bin", ExpiresIn=-10
+    )
+    response = upload(post_expired["fields"])
+    assert response.status_code == 403, response.text
+    assert "Policy expired" in response.text
+
+    # Unknown access key
+    s3_other = boto3.client(
+        "s3",
+        endpoint_url=hs5.get_url(),
+        aws_access_key_id="unknownkey",
+        aws_secret_access_key="unknownsecret",
+    )
+    post_other = s3_other.generate_presigned_post(Bucket=bucket, Key="upload.bin")
+    response = upload(post_other["fields"])
+    assert response.status_code == 403, response.text
+
+
+def test_post_form_upload_too_large_frees_space(hs5: Hs5Runner):
+    """A file exceeding content-length-range is rejected while uploading. The
+    space reserved for it must be freed"""
+    s3_client = hs5.get_s3_client()
+    bucket = hs5.testbucketname()
+    post = s3_client.generate_presigned_post(
+        Bucket=bucket,
+        Key="big.bin",
+        Conditions=[["content-length-range", 0, 64 * 1024]],
+    )
+    response = _post_upload(
+        post["url"],
+        post["fields"],
+        "big.bin",
+        os.urandom(4 * 1024 * 1024),
+        "text/plain",
+    )
+    assert response.status_code == 400, response.text
+    assert "EntityTooLarge" in response.text
+
+    with pytest.raises(ClientError) as e:
+        s3_client.head_object(Bucket=bucket, Key="big.bin")
+    assert e.value.response.get("Error", {}).get("Code") == "404"
+
+    # The data file is not extended for the never written reserved space, so
+    # size - free only settles after the next write. If the reserved space
+    # leaked, used would include it
+    s3_client.put_object(Bucket=bucket, Key="other.bin", Body=os.urandom(65536))
+    hs5.wait_for_used(65536)
+
+
+def _post_form_prefix(fields: dict[str, str], key: str, boundary: str) -> bytes:
+    """Multipart form data up to (including) the headers of the file part"""
+    body = b""
+    for name, value in {**fields, "key": key}.items():
+        body += (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+            f"{value}\r\n"
+        ).encode()
+    body += (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="{key}"\r\n'
+        "Content-Type: application/octet-stream\r\n\r\n"
+    ).encode()
+    return body
+
+
+def _assert_no_leaked_space(hs5: Hs5Runner, key: str) -> None:
+    """The failed upload must not exist and its reserved space must be freed.
+    The data file is not extended for never written reserved space, so size -
+    free only settles after the next write. Leaked space would be counted as used"""
+    s3_client = hs5.get_s3_client()
+    with pytest.raises(ClientError) as e:
+        s3_client.head_object(Bucket=hs5.testbucketname(), Key=key)
+    assert e.value.response.get("Error", {}).get("Code") == "404"
+    s3_client.put_object(
+        Bucket=hs5.testbucketname(), Key="other.bin", Body=os.urandom(65536)
+    )
+    hs5.wait_for_used(65536)
+
+
+@pytest.mark.parametrize("variant", ["truncated_file", "malformed_after_file"])
+def test_post_form_upload_parse_error_frees_space(hs5: Hs5Runner, variant: str):
+    """Form data ending inside the file part, or a multipart parsing error after
+    the file part, fails the upload after its space was reserved"""
+    s3_client = hs5.get_s3_client()
+    post = s3_client.generate_presigned_post(
+        Bucket=hs5.testbucketname(), Key="broken.bin"
+    )
+    boundary = "hs5testboundary"
+    body = _post_form_prefix(post["fields"], "broken.bin", boundary) + os.urandom(
+        1024 * 1024
+    )
+    if variant == "malformed_after_file":
+        # Part headers that are never terminated
+        body += f"\r\n--{boundary}\r\n".encode() + b"X" * 100 + b"\r\n"
+    response = requests.post(
+        post["url"],
+        data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+    )
+    assert response.status_code == 400, response.text
+
+    _assert_no_leaked_space(hs5, "broken.bin")
+
+
+def test_post_form_upload_disconnect_frees_space(hs5: Hs5Runner):
+    """Client disconnects while sending the file data"""
+    s3_client = hs5.get_s3_client()
+    post = s3_client.generate_presigned_post(
+        Bucket=hs5.testbucketname(), Key="disconnect.bin"
+    )
+    boundary = "hs5testboundary"
+    prefix = _post_form_prefix(post["fields"], "disconnect.bin", boundary)
+    url = urlsplit(post["url"])
+
+    conn = http.client.HTTPConnection(url.hostname, url.port, timeout=30)
+    conn.putrequest("POST", url.path, skip_accept_encoding=True)
+    conn.putheader("Content-Type", f"multipart/form-data; boundary={boundary}")
+    conn.putheader("Content-Length", str(len(prefix) + 8 * 1024 * 1024))
+    conn.endheaders()
+    conn.send(prefix)
+    chunk = os.urandom(256 * 1024)
+    for _ in range(8):
+        conn.send(chunk)
+    # Give the body thread time to write the data received so far
+    time.sleep(0.5)
+    conn.sock.shutdown(socket.SHUT_RDWR)
+    conn.close()
+
+    _assert_no_leaked_space(hs5, "disconnect.bin")
+
+
+def test_post_form_upload_bucket_url_trailing_slash(hs5: Hs5Runner):
+    """Form upload URL of the form https://host/bucket/"""
+    s3_client = hs5.get_s3_client()
+    bucket = hs5.testbucketname()
+    post = s3_client.generate_presigned_post(Bucket=bucket, Key="slash.bin")
+    data = os.urandom(100)
+    response = _post_upload(
+        f"{hs5.get_url()}/{bucket}/", post["fields"], "slash.bin", data, "text/plain"
+    )
+    assert response.status_code == 204, response.text
+    assert s3_client.get_object(Bucket=bucket, Key="slash.bin")["Body"].read() == data
+
+
+@pytest.mark.parametrize("status", ["200", "201", "204"])
+def test_post_form_upload_success_action_status(hs5: Hs5Runner, status: str):
+    s3_client = hs5.get_s3_client()
+    bucket = hs5.testbucketname()
+
+    post = s3_client.generate_presigned_post(
+        Bucket=bucket,
+        Key="upload.bin",
+        Fields={"success_action_status": status, "Content-Type": "image/png"},
+        Conditions=[{"success_action_status": status}, {"Content-Type": "image/png"}],
+    )
+    data = os.urandom(100)
+    response = requests.post(
+        post["url"],
+        data=post["fields"],
+        # Content-Type form field takes precedence over the file part's type
+        files={"file": ("upload.bin", data, "text/plain")},
+    )
+    assert response.status_code == int(status), response.text
+    if status == "201":
+        assert "<Key>upload.bin</Key>" in response.text
+        assert f"<Bucket>{bucket}</Bucket>" in response.text
+
+    obj = s3_client.get_object(Bucket=bucket, Key="upload.bin")
+    assert obj["Body"].read() == data
+    assert obj["ContentType"] == "image/png"
+
+
+def test_post_form_upload_signed_policy_v2(hs5: Hs5Runner):
+    bucket = hs5.testbucketname()
+    s3_client = boto3.client(
+        "s3",
+        endpoint_url=hs5.get_url(),
+        aws_access_key_id="root",
+        aws_secret_access_key=hs5._root_key,
+        config=botocore.config.Config(signature_version="s3"),
+    )
+    post = s3_client.generate_presigned_post(Bucket=bucket, Key="v2.bin")
+    assert "AWSAccessKeyId" in post["fields"]
+    data = os.urandom(100)
+    response = _post_upload(post["url"], post["fields"], "v2.bin", data, "text/plain")
+    assert response.status_code == 204, response.text
+    assert (
+        hs5.get_s3_client().get_object(Bucket=bucket, Key="v2.bin")["Body"].read()
+        == data
+    )
+
+
+def test_post_form_upload_fields_after_file(hs5: Hs5Runner):
+    """Fields after the file field are ignored"""
+    s3_client = hs5.get_s3_client()
+    bucket = hs5.testbucketname()
+    post = s3_client.generate_presigned_post(Bucket=bucket, Key="after.bin")
+    boundary = "hs5testboundary"
+
+    def part(name: str, value: bytes, filename: Optional[str] = None) -> bytes:
+        disp = f'form-data; name="{name}"' + (
+            f'; filename="{filename}"' if filename else ""
+        )
+        return (
+            f"--{boundary}\r\nContent-Disposition: {disp}\r\n\r\n".encode()
+            + value
+            + b"\r\n"
+        )
+
+    data = os.urandom(100)
+    body = b"".join(part(k, v.encode()) for k, v in post["fields"].items())
+    body += part("file", data, "after.bin") + part("other", b"value")
+    body += f"--{boundary}--\r\n".encode()
+    response = requests.post(
+        post["url"],
+        data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+    )
+    assert response.status_code == 204, response.text
+    assert s3_client.get_object(Bucket=bucket, Key="after.bin")["Body"].read() == data
 
 
 def test_put_bucket_cors(hs5: Hs5Runner):

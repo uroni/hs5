@@ -17,6 +17,8 @@
 #include <folly/io/IOBuf.h>
 #include <folly/io/async/EventBase.h>
 #include <folly/io/async/EventBaseManager.h>
+#include <limits>
+#include <map>
 #include <memory>
 #include <proxygen/httpserver/HTTPServer.h>
 #include <proxygen/httpserver/RequestHandler.h>
@@ -108,8 +110,8 @@ enum class PostObjectState
     Init,
     MultipartParsingError,
     Error,
-    ParseSuccessActionStatus,
-    ParseKey,
+    // Receiving a non-file form field (name in PostObjectData::currentField)
+    ParseField,
     File,
     Done
 };
@@ -124,9 +126,17 @@ struct PostObjectData
     std::unique_ptr<folly::IOBuf> bodyBuf;
     proxygen::RFC1867Codec rfc1867Codec;
     PostObjectState state = PostObjectState::Init;
-    std::optional<std::string> successActionStatus;
-    std::optional<std::string> key;
+    // Form fields before the file field, by lower case name
+    std::map<std::string, std::string> fields;
+    std::string currentField;
+    size_t fieldsSize = 0;
+    // File size limits from the policy's content-length-range condition
+    int64_t minLength = 0;
+    int64_t maxLength = std::numeric_limits<int64_t>::max();
     int64_t expectedLength = 0;
+    // postObject started reserving extents for the file. On failure the body thread
+    // has to run once more to free them
+    bool writeStarted = false;
 };
 
 ParsePartRes parsePartExtsFromStr(const std::string& rdata);
@@ -507,6 +517,8 @@ private:
     bool unserializeMetadataValues(CRData& rdata);
 
     void postObject() REQUIRES(httpThread, requestActive);
+    // Sends an error response and finishes a PostObject request
+    void postObjectFail(const uint16_t status, const std::string& statusMsg, const S3ErrorCode code, const std::string_view msg) REQUIRES(httpThread);
 
     // Parses x-amz-copy-source and checks that accessKey may read the source.
     // Sends an error response and returns nullopt otherwise

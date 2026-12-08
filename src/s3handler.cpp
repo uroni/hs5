@@ -43,6 +43,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <nlohmann/json.hpp>
 #include <openssl/crypto.h>
 #include <openssl/hmac.h>
 #include <openssl/md5.h>
@@ -53,6 +54,7 @@
 #include <proxygen/lib/http/HTTPMethod.h>
 #include <proxygen/lib/utils/HTTPTime.h>
 #include <proxygen/lib/utils/ParseURL.h>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -1747,7 +1749,12 @@ enum class S3ErrorCode
     NotImplemented,
     ObjectLockConfigurationNotFoundError,
     KeyTooLongError,
-    NoSuchUpload
+    NoSuchUpload,
+    EntityTooLarge,
+    EntityTooSmall,
+    SignatureDoesNotMatch,
+    InvalidPolicyDocument,
+    MaxPostPreDataLengthExceeded
 };
 
 std::string_view s3errorCodeToStr(const S3ErrorCode code)
@@ -1792,6 +1799,16 @@ std::string_view s3errorCodeToStr(const S3ErrorCode code)
             return "ObjectLockConfigurationNotFoundError";
         case S3ErrorCode::KeyTooLongError:
             return "KeyTooLongError";
+        case S3ErrorCode::EntityTooLarge:
+            return "EntityTooLarge";
+        case S3ErrorCode::EntityTooSmall:
+            return "EntityTooSmall";
+        case S3ErrorCode::SignatureDoesNotMatch:
+            return "SignatureDoesNotMatch";
+        case S3ErrorCode::InvalidPolicyDocument:
+            return "InvalidPolicyDocument";
+        case S3ErrorCode::MaxPostPreDataLengthExceeded:
+            return "MaxPostPreDataLengthExceeded";
         case S3ErrorCode::NoSuchUpload:
             return "NoSuchUpload";
         default:
@@ -1837,6 +1854,16 @@ std::string_view s3errorMsg(const S3ErrorCode code)
             return "Object Lock configuration does not exist for this bucket";
         case S3ErrorCode::KeyTooLongError:
             return "Your key is too long";
+        case S3ErrorCode::EntityTooLarge:
+            return "Your proposed upload exceeds the maximum allowed size";
+        case S3ErrorCode::EntityTooSmall:
+            return "Your proposed upload is smaller than the minimum allowed size";
+        case S3ErrorCode::SignatureDoesNotMatch:
+            return "The request signature we calculated does not match the signature you provided. Check your key and signing method.";
+        case S3ErrorCode::InvalidPolicyDocument:
+            return "The content of the form does not meet the conditions specified in the policy document.";
+        case S3ErrorCode::MaxPostPreDataLengthExceeded:
+            return "Your POST request fields preceding the upload file were too large.";
         case S3ErrorCode::NoSuchUpload:
             return "The specified multipart upload does not exist. The upload ID might be invalid, or the multipart upload might have been aborted or completed.";
         default:
@@ -3164,7 +3191,9 @@ void S3Handler::onRequest(std::unique_ptr<HTTPMessage> headers) noexcept
                 return;
             }
 
-            const auto bucketName = path.substr(1);
+            auto bucketName = path.substr(1);
+            if (bucketName.ends_with('/'))
+                bucketName.remove_suffix(1);
 
             const auto bucketInfoOpt = buckets::getBucketInfo(bucketName);
             if (!bucketInfoOpt)
@@ -8502,7 +8531,32 @@ void S3Handler::finalizePutObject(folly::EventBase* evb, std::shared_ptr<S3Handl
                 setFinished();
                 ResponseBuilder resp(downstream());
                 const auto etag = fmt::format("\"{}\"", folly::hexlify(etagBin));
-                resp.status(200, "OK");
+                std::string postResponseBody;
+                if (request_action == Action::PostObject)
+                {
+                    // Like S3: 204 unless success_action_status is 200 or 201
+                    const auto itStatus = postObjectData->fields.find("success_action_status");
+                    const std::string_view successStatus = itStatus != postObjectData->fields.end() ? std::string_view(itStatus->second) : std::string_view();
+                    if (successStatus == "200")
+                        resp.status(200, "OK");
+                    else if (successStatus == "201")
+                    {
+                        resp.status(201, "Created");
+                        const auto bucketName = buckets::getBucketName(keyInfo.bucketId);
+                        postResponseBody = fmt::format("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                                                       "<PostResponse>\n"
+                                                       "<Location>/{}/{}</Location>\n"
+                                                       "<Bucket>{}</Bucket>\n"
+                                                       "<Key>{}</Key>\n"
+                                                       "<ETag>{}</ETag>\n"
+                                                       "</PostResponse>",
+                                                       escapeXML(bucketName), escapeXML(keyInfo.key), escapeXML(bucketName), escapeXML(keyInfo.key), escapeXML(etag));
+                    }
+                    else
+                        resp.status(204, "No Content");
+                }
+                else
+                    resp.status(200, "OK");
                 resp.header(HTTPHeaderCode::HTTP_HEADER_ETAG, etag);
                 if(keyInfo.version != 0)
                     resp.header("x-amz-version-id", sfs().encrypt_id(keyInfo.version));
@@ -8527,6 +8581,11 @@ void S3Handler::finalizePutObject(folly::EventBase* evb, std::shared_ptr<S3Handl
                                     "<LastModified>{}</LastModified>\n"
                                     "</CopyObjectResult>", etag, format_last_modified(lastModified));
                     resp.body(bodyStr);
+                }
+                else if (!postResponseBody.empty())
+                {
+                    resp.header(HTTPHeaderCode::HTTP_HEADER_CONTENT_TYPE, "application/xml");
+                    resp.body(postResponseBody);
                 }
                 resp.sendWithEOM(); });
 }
@@ -8611,11 +8670,7 @@ void S3Handler::onEOM() noexcept
         if (request_action == Action::PostObject && postObjectData->state != PostObjectState::Done)
         {
             XLOGF(WARN, "Received EOM for PostObject but not finished parsing form data");
-            ResponseBuilder(downstream())
-                .status(400, "Bad request")
-                .body("Received EOM for PostObject but not finished parsing form data")
-                .sendWithEOM();
-            setFinished();
+            postObjectFail(400, "Bad request", S3ErrorCode::InvalidArgument, "Received EOM for PostObject but not finished parsing form data");
             return;
         }
 
@@ -8733,7 +8788,9 @@ void S3Handler::onError(ProxygenError err) noexcept
     setFinished();
     paused_ = true;
 
-    if (request_action == Action::PutObject || request_action == Action::PutObjectPart)
+    if (request_action == Action::PutObject || request_action == Action::PutObjectPart ||
+        (request_action == Action::PostObject && postObjectData &&
+         postObjectData->writeStarted))
     {
         XLOGF(WARN, "Error stopping put: {}", getErrorString(err));
 
@@ -9724,6 +9781,293 @@ void S3Handler::sigCheckFailed()
 #endif
 }
 
+namespace
+{
+    struct PostPolicyResult
+    {
+        std::optional<S3ErrorCode> error;
+        uint16_t errorStatus = 403;
+        std::string errorMsg;
+        std::string accessKey;
+        int64_t minLength = 0;
+        int64_t maxLength = std::numeric_limits<int64_t>::max();
+    };
+
+    const std::string* postField(const std::map<std::string, std::string>& fields, const std::string& name)
+    {
+        const auto it = fields.find(name);
+        return it == fields.end() ? nullptr : &it->second;
+    }
+
+    std::optional<int64_t> jsonToInt64(const nlohmann::json& val)
+    {
+        if (val.is_number_integer())
+            return val.get<int64_t>();
+        if (val.is_string())
+        {
+            const auto res = folly::tryTo<int64_t>(val.get_ref<const std::string&>());
+            if (res.hasValue())
+                return res.value();
+        }
+        return std::nullopt;
+    }
+
+    std::optional<std::string> jsonToStr(const nlohmann::json& val)
+    {
+        if (val.is_string())
+            return val.get<std::string>();
+        if (val.is_number() || val.is_boolean())
+            return val.dump();
+        return std::nullopt;
+    }
+
+    // Verifies the signature and conditions of a browser-based (form) upload policy
+    // (S3 SigV4 or SigV2). Field names in 'fields' are lower case. 'key' is the object key
+    // after ${filename} substitution, which conditions on the key field are checked against.
+    // Returns nullopt if the form has no policy (then only public write access applies).
+    std::optional<PostPolicyResult> checkPostPolicy(const std::map<std::string, std::string>& fields, const std::string_view bucketName, const std::string_view key)
+    {
+        PostPolicyResult res;
+        auto fail = [&res](const S3ErrorCode code, std::string msg, const uint16_t status = 403)
+        {
+            res.error = code;
+            res.errorStatus = status;
+            res.errorMsg = std::move(msg);
+            return res;
+        };
+
+        const auto policyB64 = postField(fields, "policy");
+        if (policyB64 == nullptr)
+        {
+            if (postField(fields, "x-amz-signature") || postField(fields, "signature"))
+                return fail(S3ErrorCode::InvalidArgument, "Bucket POST with a signature must contain a field named 'policy'", 400);
+            return std::nullopt;
+        }
+
+        bool sigV2 = false;
+        if (const auto alg = postField(fields, "x-amz-algorithm"))
+        {
+            if (*alg != "AWS4-HMAC-SHA256")
+                return fail(S3ErrorCode::InvalidArgument, fmt::format("Unsupported x-amz-algorithm '{}'", *alg), 400);
+
+            const auto credential = postField(fields, "x-amz-credential");
+            const auto signature = postField(fields, "x-amz-signature");
+            if (credential == nullptr || signature == nullptr)
+                return fail(S3ErrorCode::InvalidArgument, "Bucket POST must contain the fields 'x-amz-credential' and 'x-amz-signature'", 400);
+
+            std::vector<std::string> scope;
+            folly::split('/', *credential, scope);
+            if (scope.size() != 5 || scope[4] != "aws4_request")
+                return fail(S3ErrorCode::InvalidArgument, "Invalid x-amz-credential", 400);
+
+            res.accessKey = scope[0];
+            const auto secretKey = getSecretKey(res.accessKey);
+            if (secretKey.empty())
+                return fail(S3ErrorCode::AccessDenied, "");
+
+            const auto dateKey = hmacSha256Binary("AWS4" + secretKey, scope[1]);
+            const auto dateRegionKey = hmacSha256Binary(dateKey, scope[2]);
+            const auto dateRegionServiceKey = hmacSha256Binary(dateRegionKey, scope[3]);
+            const auto signingKey = hmacSha256Binary(dateRegionServiceKey, "aws4_request");
+            const auto calculated = folly::hexlify(hmacSha256Binary(signingKey, *policyB64));
+
+            if (calculated.size() != signature->size() ||
+                CRYPTO_memcmp(calculated.data(), signature->data(), calculated.size()) != 0)
+            {
+                XLOGF(INFO, "PostObject policy signature mismatch for access key {}", res.accessKey);
+                return fail(S3ErrorCode::SignatureDoesNotMatch, "");
+            }
+        }
+        else if (const auto v2AccessKey = postField(fields, "awsaccesskeyid"))
+        {
+            sigV2 = true;
+
+            if (!FLAGS_allow_sig_v2)
+                return fail(S3ErrorCode::AccessDenied, "Signature version 2 is disabled");
+
+            const auto signature = postField(fields, "signature");
+            if (signature == nullptr)
+                return fail(S3ErrorCode::InvalidArgument, "Bucket POST must contain a field named 'signature'", 400);
+
+            res.accessKey = *v2AccessKey;
+            const auto secretKey = getSecretKey(res.accessKey);
+            if (secretKey.empty())
+                return fail(S3ErrorCode::AccessDenied, "");
+
+            const auto calculated = folly::base64Encode(hmacSha1Binary(secretKey, *policyB64));
+            if (calculated.size() != signature->size() ||
+                CRYPTO_memcmp(calculated.data(), signature->data(), calculated.size()) != 0)
+            {
+                XLOGF(INFO, "PostObject policy signature (v2) mismatch for access key {}", res.accessKey);
+                return fail(S3ErrorCode::SignatureDoesNotMatch, "");
+            }
+        }
+        else
+        {
+            return fail(S3ErrorCode::InvalidArgument, "Bucket POST with a policy must contain the field 'x-amz-algorithm' or 'AWSAccessKeyId'", 400);
+        }
+
+        std::string policyStr;
+        try
+        {
+            std::string policyB64Trimmed;
+            for (const auto ch : *policyB64)
+            {
+                if (!std::isspace(static_cast<unsigned char>(ch)))
+                    policyB64Trimmed += ch;
+            }
+            policyStr = folly::base64Decode(policyB64Trimmed);
+        }
+        catch (const std::exception&)
+        {
+            return fail(S3ErrorCode::InvalidPolicyDocument, "Invalid Policy: Invalid Base64 encoding", 400);
+        }
+
+        const auto policy = nlohmann::json::parse(policyStr, nullptr, false);
+        if (policy.is_discarded() || !policy.is_object())
+            return fail(S3ErrorCode::InvalidPolicyDocument, "Invalid Policy: Invalid JSON.", 400);
+
+        const auto itExpiration = policy.find("expiration");
+        if (itExpiration == policy.end() || !itExpiration->is_string())
+            return fail(S3ErrorCode::InvalidPolicyDocument, "Invalid Policy: Policy missing expiration.", 400);
+
+        const auto expiration = parse_iso8601(itExpiration->get<std::string>());
+        if (!expiration)
+            return fail(S3ErrorCode::InvalidPolicyDocument, "Invalid Policy: Invalid 'expiration' value.", 400);
+
+        if (*expiration < std::chrono::system_clock::now())
+            return fail(S3ErrorCode::AccessDenied, "Invalid according to Policy: Policy expired.");
+
+        const auto itConditions = policy.find("conditions");
+        if (itConditions == policy.end() || !itConditions->is_array())
+            return fail(S3ErrorCode::InvalidPolicyDocument, "Invalid Policy: Policy missing conditions.", 400);
+
+        auto toLower = [](std::string str)
+        {
+            folly::toLowerAscii(str);
+            return str;
+        };
+
+        // Value of a field a condition refers to. Bucket is not a form field
+        auto fieldValue = [&fields, bucketName, key](const std::string& name) -> std::string
+        {
+            if (name == "bucket")
+                return std::string(bucketName);
+            if (name == "key")
+                return std::string(key);
+            const auto val = postField(fields, name);
+            return val ? *val : std::string();
+        };
+
+        std::set<std::string> coveredFields;
+        auto conditionFailed = [&fail](const nlohmann::json& condition)
+        {
+            return fail(S3ErrorCode::AccessDenied, fmt::format("Invalid according to Policy: Policy Condition failed: {}", condition.dump()));
+        };
+        auto invalidCondition = [&fail](const nlohmann::json& condition)
+        {
+            return fail(S3ErrorCode::InvalidPolicyDocument, fmt::format("Invalid Policy: Invalid condition: {}", condition.dump()), 400);
+        };
+
+        for (const auto& condition : *itConditions)
+        {
+            if (condition.is_object())
+            {
+                if (condition.empty())
+                    return invalidCondition(condition);
+
+                for (const auto& [name, val] : condition.items())
+                {
+                    const auto expected = jsonToStr(val);
+                    if (!expected)
+                        return invalidCondition(condition);
+                    const auto lname = toLower(name);
+                    coveredFields.insert(lname);
+                    if (fieldValue(lname) != *expected)
+                        return conditionFailed(condition);
+                }
+            }
+            else if (condition.is_array() && condition.size() == 3 && condition[0].is_string())
+            {
+                const auto op = toLower(condition[0].get<std::string>());
+                if (op == "content-length-range")
+                {
+                    const auto minLength = jsonToInt64(condition[1]);
+                    const auto maxLength = jsonToInt64(condition[2]);
+                    if (!minLength || !maxLength || *minLength < 0 || *minLength > *maxLength)
+                        return invalidCondition(condition);
+                    res.minLength = std::max(res.minLength, *minLength);
+                    res.maxLength = std::min(res.maxLength, *maxLength);
+                    continue;
+                }
+
+                if (!condition[1].is_string())
+                    return invalidCondition(condition);
+                const auto& fieldRef = condition[1].get_ref<const std::string&>();
+                if (!fieldRef.starts_with('$'))
+                    return invalidCondition(condition);
+                const auto lname = toLower(fieldRef.substr(1));
+                const auto expected = jsonToStr(condition[2]);
+                if (!expected)
+                    return invalidCondition(condition);
+
+                coveredFields.insert(lname);
+                const auto actual = fieldValue(lname);
+                if (op == "eq")
+                {
+                    if (actual != *expected)
+                        return conditionFailed(condition);
+                }
+                else if (op == "starts-with")
+                {
+                    if (!actual.starts_with(*expected))
+                        return conditionFailed(condition);
+                }
+                else
+                {
+                    return invalidCondition(condition);
+                }
+            }
+            else
+            {
+                return invalidCondition(condition);
+            }
+        }
+
+        for (const auto& [name, val] : fields)
+        {
+            // Fields that need not be in the policy
+            if (name == "policy" || name.starts_with("x-ignore-"))
+                continue;
+            if (sigV2 ? (name == "awsaccesskeyid" || name == "signature") : name == "x-amz-signature")
+                continue;
+
+            if (!coveredFields.contains(name))
+                return fail(S3ErrorCode::AccessDenied, fmt::format("Invalid according to Policy: Extra input fields: {}", name));
+        }
+
+        return res;
+    }
+} // namespace
+
+void S3Handler::postObjectFail(const uint16_t status, const std::string& statusMsg, const S3ErrorCode code, const std::string_view msg)
+{
+    ResponseBuilder(downstream())
+        .status(status, statusMsg)
+        .body(s3errorXml(code, msg, "", ""))
+        .sendWithEOM();
+    postObjectData->state = PostObjectState::Error;
+    setFinished();
+
+    if (postObjectData->writeStarted)
+    {
+        // Let the body thread see the aborted extents state and free the extents
+        std::scoped_lock lock{ bodyMutex };
+        bodyQueue.emplace(BodyObj{ .offset = body_eom_offset, .body = {}, .unpause = false });
+        startReadBodyThread(folly::EventBaseManager::get()->getEventBase());
+    }
+}
+
 int S3Handler::onFieldStart(const std::string& name,
                             folly::Optional<std::string> filename,
                             std::unique_ptr<proxygen::HTTPMessage> msg,
@@ -9732,76 +10076,87 @@ int S3Handler::onFieldStart(const std::string& name,
     assertInCallback();
     XLOGF(DBG0, "onFieldStart name {} filename {} postBytesProcessed {}", name, filename ? *filename : "nullopt", postBytesProcessed);
 
-    if (name == "success_action_status")
+    // Fields after the file field are ignored
+    if (postObjectData->state == PostObjectState::Done)
+        return 0;
+
+    if (postObjectData->state != PostObjectState::Init)
     {
-        if (postObjectData->state != PostObjectState::Init)
-        {
-            XLOGF(WARN, "Multipart form data field 'success_action_status' received in invalid state {}", static_cast<int>(postObjectData->state));
-            postObjectData->state = PostObjectState::MultipartParsingError;
-            return -1;
-        }
-
-        postObjectData->state = PostObjectState::ParseSuccessActionStatus;
+        XLOGF(WARN, "Multipart form data field '{}' received in invalid state {}", name, static_cast<int>(postObjectData->state));
+        postObjectData->state = PostObjectState::MultipartParsingError;
+        return -1;
     }
-    else if (name == "key")
+
+    std::string lname = name;
+    folly::toLowerAscii(lname);
+
+    if (lname != "file")
     {
-        if (postObjectData->state != PostObjectState::Init)
+        if (postObjectData->fields.contains(lname))
         {
-            XLOGF(WARN, "Multipart form data field 'key' received in invalid state {}", static_cast<int>(postObjectData->state));
-            postObjectData->state = PostObjectState::MultipartParsingError;
+            XLOGF(WARN, "Multipart form data field '{}' received twice", name);
+            postObjectFail(400, "Bad request", S3ErrorCode::InvalidArgument, fmt::format("Bucket POST contains the field '{}' more than once", name));
             return -1;
         }
 
-        postObjectData->key = std::string();
-        postObjectData->state = PostObjectState::ParseKey;
+        postObjectData->fields.emplace(lname, std::string());
+        postObjectData->currentField = std::move(lname);
+        postObjectData->state = PostObjectState::ParseField;
+        return 0;
     }
-    else if (name == "file")
+
+    if (!filename)
     {
-        if (postObjectData->state != PostObjectState::Init)
-        {
-            XLOGF(WARN, "Multipart form data field 'file' received in invalid state {}", static_cast<int>(postObjectData->state));
-            postObjectData->state = PostObjectState::MultipartParsingError;
-            return -1;
-        }
-
-        if (!filename)
-        {
-            XLOGF(WARN, "Multipart form data field 'file' is missing filename");
-            postObjectData->state = PostObjectState::MultipartParsingError;
-            return 0;
-        }
-
-        if (postBytesProcessed > put_remaining)
-        {
-            XLOGF(WARN, "Multipart form data field 'file' has already received more data than expected. postBytesProcessed {} put_remaining {}", postBytesProcessed, put_remaining.load(std::memory_order_relaxed));
-            postObjectData->state = PostObjectState::MultipartParsingError;
-            return 0;
-        }
-
-        // postObject has not been started yet
-        assertRequestOwner();
-
-        if (!postObjectData->key || postObjectData->key->empty())
-        {
-            XLOGF(WARN, "Multipart form data field 'key' missing before field 'file'");
-            ResponseBuilder(downstream())
-                .status(400, "Bad request")
-                .body(s3errorXml(S3ErrorCode::InvalidArgument, "Bucket POST must contain a field named 'key'.  If it is specified, please check the order of the fields.", fullKeyPath(), ""))
-                .sendWithEOM();
-            postObjectData->state = PostObjectState::Error;
-            setFinished();
-            return -1;
-        }
-
-        postObjectData->state = PostObjectState::File;
-        keyInfo.key = std::move(*postObjectData->key);
-        constexpr std::string_view filenameVar = "${filename}";
-        for (size_t pos = keyInfo.key.find(filenameVar); pos != std::string::npos; pos = keyInfo.key.find(filenameVar, pos + filename->size()))
-            keyInfo.key.replace(pos, filenameVar.size(), *filename);
-        put_remaining -= postBytesProcessed;
-        postObjectData->expectedLength = put_remaining;
-        postObject();
+        XLOGF(WARN, "Multipart form data field 'file' is missing filename");
+        postObjectData->state = PostObjectState::MultipartParsingError;
+        return 0;
     }
+
+    if (postBytesProcessed > put_remaining)
+    {
+        XLOGF(WARN, "Multipart form data field 'file' has already received more data than expected. postBytesProcessed {} put_remaining {}", postBytesProcessed, put_remaining.load(std::memory_order_relaxed));
+        postObjectData->state = PostObjectState::MultipartParsingError;
+        return 0;
+    }
+
+    // postObject has not been started yet
+    assertRequestOwner();
+
+    const auto itKey = postObjectData->fields.find("key");
+    if (itKey == postObjectData->fields.end() || itKey->second.empty())
+    {
+        XLOGF(WARN, "Multipart form data field 'key' missing before field 'file'");
+        ResponseBuilder(downstream())
+            .status(400, "Bad request")
+            .body(s3errorXml(S3ErrorCode::InvalidArgument, "Bucket POST must contain a field named 'key'.  If it is specified, please check the order of the fields.", fullKeyPath(), ""))
+            .sendWithEOM();
+        postObjectData->state = PostObjectState::Error;
+        setFinished();
+        return -1;
+    }
+
+    keyInfo.key = itKey->second;
+    constexpr std::string_view filenameVar = "${filename}";
+    for (size_t pos = keyInfo.key.find(filenameVar); pos != std::string::npos; pos = keyInfo.key.find(filenameVar, pos + filename->size()))
+        keyInfo.key.replace(pos, filenameVar.size(), *filename);
+
+    // Content type from the Content-Type form field, otherwise from the file part
+    std::string contentTypeStr;
+    if (const auto itContentType = postObjectData->fields.find("content-type"); itContentType != postObjectData->fields.end())
+        contentTypeStr = itContentType->second;
+    else if (msg)
+        contentTypeStr = msg->getHeaders().getSingleOrEmpty(proxygen::HTTP_HEADER_CONTENT_TYPE);
+
+    if (!contentTypeStr.empty())
+    {
+        objMetadata = std::make_unique<ObjMetadata>();
+        objMetadata->contentType = contentTypeFromStr(contentTypeStr);
+    }
+
+    postObjectData->state = PostObjectState::File;
+    put_remaining -= postBytesProcessed;
+    postObjectData->expectedLength = put_remaining;
+    postObject();
     return 0;
 }
 
@@ -9812,24 +10167,31 @@ int S3Handler::onFieldData(std::unique_ptr<folly::IOBuf> data,
     XLOGF(DBG0, "onFieldData postBytesProcessed {} state {}", postBytesProcessed, static_cast<int>(postObjectData->state));
     switch (postObjectData->state)
     {
-        case PostObjectState::ParseSuccessActionStatus:
+        case PostObjectState::ParseField:
         {
-            auto str = data->moveToFbString().toStdString();
-            if (!postObjectData->successActionStatus)
-                postObjectData->successActionStatus = str;
-            else
-                postObjectData->successActionStatus.value() += str;
-            break;
-        }
-        case PostObjectState::ParseKey:
-        {
-            postObjectData->key.value() += data->moveToFbString().toStdString();
+            // Same limit as S3 for the form fields before the file
+            constexpr size_t maxFieldsSize = 20 * 1024;
+            const auto len = data->computeChainDataLength();
+            postObjectData->fieldsSize += len;
+            if (postObjectData->fieldsSize > maxFieldsSize)
+            {
+                XLOGF(WARN, "PostObject form fields before the file field are too large ({} bytes)", postObjectData->fieldsSize);
+                postObjectFail(400, "Bad request", S3ErrorCode::MaxPostPreDataLengthExceeded, "");
+                return -1;
+            }
+            postObjectData->fields[postObjectData->currentField] += data->moveToFbString().toStdString();
             break;
         }
         case PostObjectState::File:
         {
             auto evb = folly::EventBaseManager::get()->getEventBase();
             const auto body_bytes = data->computeChainDataLength();
+            if (static_cast<int64_t>(done_bytes + body_bytes) > postObjectData->maxLength)
+            {
+                XLOGF(INFO, "PostObject file is larger than the policy allows ({} bytes)", postObjectData->maxLength);
+                postObjectFail(400, "Bad request", S3ErrorCode::EntityTooLarge, "");
+                return -1;
+            }
             std::scoped_lock lock{ bodyMutex };
             const bool pause = bodyQueue.size() > 7;
             if (pause)
@@ -9837,6 +10199,7 @@ int S3Handler::onFieldData(std::unique_ptr<folly::IOBuf> data,
             bodyQueue.emplace(BodyObj{ .offset = done_bytes, .body = std::move(data), .unpause = pause });
             startReadBodyThread(evb);
             done_bytes += body_bytes;
+            break;
         }
         default:
             break;
@@ -9852,13 +10215,19 @@ void S3Handler::onFieldEnd(bool endedOnBoundary,
 
     if (postObjectData->state == PostObjectState::File)
     {
+        if (static_cast<int64_t>(done_bytes) < postObjectData->minLength)
+        {
+            XLOGF(INFO, "PostObject file is smaller than the policy allows ({} < {} bytes)", done_bytes, postObjectData->minLength);
+            postObjectFail(400, "Bad request", S3ErrorCode::EntityTooSmall, "");
+            return;
+        }
+
         // Unused space at the end of extents is removed in onBodyCPU, as extents may not be
         // initialized yet and are used by the body thread
         XLOGF(DBG0, "PostObject done. Received {} of {} expected bytes", done_bytes, postObjectData->expectedLength);
         postObjectData->state = PostObjectState::Done;
     }
-    else if (postObjectData->state != PostObjectState::MultipartParsingError &&
-             postObjectData->state != PostObjectState::Error)
+    else if (postObjectData->state == PostObjectState::ParseField)
         postObjectData->state = PostObjectState::Init;
 }
 
@@ -9873,13 +10242,33 @@ void S3Handler::postObject()
 {
     assertRequestOwner();
     const auto bucketName = buckets::getBucketName(keyInfo.bucketId);
-    const auto resource = fmt::format("arn:aws:s3:::{}", bucketName);
+    const auto resource = fmt::format("arn:aws:s3:::{}/{}", bucketName, keyInfo.key);
 
-    // TODO: Use Signature param
-
-    if (!isAuthorized(resource, Action::PostObject, -1))
+    const auto policyRes = checkPostPolicy(postObjectData->fields, bucketName, keyInfo.key);
+    if (policyRes && policyRes->error)
     {
-        XLOGF(WARN, "Unauthorized PostObject request for bucket {} key {}", bucketName, keyInfo.key);
+        XLOGF(INFO, "PostObject policy check failed for bucket {} key {}: {}", bucketName, keyInfo.key, policyRes->errorMsg);
+        sigCheckFailed();
+        ResponseBuilder(downstream())
+            .status(policyRes->errorStatus, policyRes->errorStatus == 403 ? "Forbidden" : (policyRes->errorStatus == 501 ? "Not Implemented" : "Bad request"))
+            .body(s3errorXml(*policyRes->error, policyRes->errorMsg, fullKeyPath(), ""))
+            .sendWithEOM();
+        postObjectData->state = PostObjectState::Error;
+        setFinished();
+        return;
+    }
+
+    if (policyRes)
+    {
+        postObjectData->minLength = policyRes->minLength;
+        postObjectData->maxLength = policyRes->maxLength;
+    }
+
+    const bool authorized = policyRes ? isAuthorized(resource, Action::PostObject, policyRes->accessKey)
+                                      : isAuthorized(resource, Action::PostObject, -1);
+    if (!authorized)
+    {
+        XLOGF(WARN, "Unauthorized PostObject request for bucket {} key {} access key {}", bucketName, keyInfo.key, policyRes ? policyRes->accessKey : std::string());
         ResponseBuilder(downstream())
             .status(403, "Forbidden")
             .body(s3errorXml(S3ErrorCode::AccessDenied, "", fullKeyPath(), ""))
@@ -9890,6 +10279,8 @@ void S3Handler::postObject()
     }
 
     sigCheckOk();
+
+    postObjectData->writeStarted = true;
 
     auto evb = folly::EventBaseManager::get()->getEventBase();
     runInCpuThread(self,
