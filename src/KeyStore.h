@@ -94,8 +94,9 @@ public:
     // the storage engine is started (to count modifications replayed from the WAL)
     static void setupCounters(SingleFileStorage::SFSOptions& options);
 
-    // Creates the bucket (with versioning enabled) if it does not exist yet and marks it as Redis bucket
-    static bool initBucket(const std::string& bucket);
+    // Creates the bucket (with versioning enabled) if it does not exist yet and marks it as Redis bucket (also used for
+    // AMQP). protocol: Name of the protocol using the bucket, for log messages
+    static bool initBucket(const std::string& bucket, std::string_view protocol);
 
     // Starts the background expiry
     void start() EXCLUDES(expiryThreadMutex);

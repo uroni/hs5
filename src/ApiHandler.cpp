@@ -288,9 +288,9 @@ void ApiHandler::init()
                 if (bucketName.empty())
                     continue;
 
-                if (!buckets::isValidBucketName(bucketName))
+                if (const auto err = buckets::bucketNameError(bucketName))
                 {
-                    XLOGF(WARNING, "Invalid bucket name {}. Skipping creation of this bucket.", bucketName);
+                    XLOGF(WARNING, "Invalid bucket name '{}': {}. Skipping creation of this bucket.", bucketName, *err);
                     continue;
                 }
 
@@ -762,8 +762,8 @@ Api::AddBucketResp ApiHandler::addBucket(const Api::AddBucketParams& params, con
     if (!isAuthorized("arn:aws:s3:::buckets", Action::CreateBucket, sessionStorage.userId))
         throw ApiError(Api::Herror::accessDenied);
 
-    if (!buckets::isValidBucketName(params.bucketName))
-        throw ApiError(Api::Herror::invalidBucketName, fmt::format("Bucket name {} is not valid", params.bucketName));
+    if (const auto err = buckets::bucketNameError(params.bucketName))
+        throw ApiError(Api::Herror::invalidBucketName, fmt::format("Bucket name {} is not valid: {}", params.bucketName, *err));
 
     const auto bucketId = buckets::addBucket(params.bucketName, true);
     if (bucketId < 0)

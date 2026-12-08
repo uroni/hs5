@@ -336,9 +336,9 @@ int realMain(int argc, char* argv[])
 
     proxygen::HTTPSessionBase::setMaxReadBufferSize(FLAGS_max_put_buffer_size);
 
-    if (FLAGS_redis_port != -1 && !KeyStore::initBucket(FLAGS_redis_bucket))
+    if (FLAGS_redis_port != -1 && !KeyStore::initBucket(FLAGS_redis_bucket, "Redis"))
         return 1;
-    if (FLAGS_amqp_port != -1 && !KeyStore::initBucket(FLAGS_amqp_bucket))
+    if (FLAGS_amqp_port != -1 && !KeyStore::initBucket(FLAGS_amqp_bucket, "AMQP"))
         return 1;
     if (!FLAGS_post_s3_changes_to_amqp_queues.empty() && FLAGS_amqp_port == -1)
     {

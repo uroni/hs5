@@ -138,11 +138,24 @@ namespace buckets
 
     bool isValidBucketName(const std::string_view bucketName)
     {
-        if (bucketName.size() < 3 || bucketName.size() > 63)
-            return false;
+        return !bucketNameError(bucketName);
+    }
 
-        if (bucketName.starts_with("xn--") || bucketName.starts_with("sthree-") || bucketName.starts_with("amzn-s3-demo-") || bucketName.ends_with("-s3alias") || bucketName.ends_with("--ol-s3") || bucketName.ends_with(".mrap") || bucketName.ends_with("--x-s3") || bucketName.ends_with("--table-s3"))
-            return false;
+    std::optional<std::string> bucketNameError(const std::string_view bucketName)
+    {
+        if (bucketName.size() < 3 || bucketName.size() > 63)
+            return fmt::format("it has to be between 3 and 63 characters long (it has {})", bucketName.size());
+
+        for (const std::string_view prefix : { "xn--", "sthree-", "amzn-s3-demo-" })
+        {
+            if (bucketName.starts_with(prefix))
+                return fmt::format("it must not start with '{}'", prefix);
+        }
+        for (const std::string_view suffix : { "-s3alias", "--ol-s3", ".mrap", "--x-s3", "--table-s3" })
+        {
+            if (bucketName.ends_with(suffix))
+                return fmt::format("it must not end with '{}'", suffix);
+        }
 
         // TODO: Check for IP address like names (e.g. 192.168.5.4)
 
@@ -154,21 +167,21 @@ namespace buckets
             {
                 if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
                     continue;
-                return false;
+                return "it has to begin and end with a lower case letter or a number";
             }
             else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.')
             {
                 if (c == '.')
                 {
                     if (lastPeriod != std::string_view::npos && i - 1 == lastPeriod)
-                        return false;
+                        return "it must not contain two adjacent periods";
                     lastPeriod = i;
                 }
                 continue;
             }
-            return false;
+            return "it may only contain lower case letters, numbers, hyphens and periods";
         }
-        return true;
+        return std::nullopt;
     }
 
     std::optional<int64_t> getBucket(const std::string_view bucketName)

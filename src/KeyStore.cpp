@@ -1182,11 +1182,11 @@ std::unique_ptr<KeyStore::CollOps> KeyStore::collOps(const int64_t bucketId, con
     return std::make_unique<SmallCollOps>(cs.small);
 }
 
-bool KeyStore::initBucket(const std::string& bucket)
+bool KeyStore::initBucket(const std::string& bucket, const std::string_view protocol)
 {
-    if (!buckets::isValidBucketName(bucket))
+    if (const auto err = buckets::bucketNameError(bucket))
     {
-        XLOGF(ERR, "Invalid Redis bucket name {}", bucket);
+        XLOGF(ERR, "Invalid {} bucket name '{}': {}", protocol, bucket, *err);
         return false;
     }
 
@@ -1194,14 +1194,14 @@ bool KeyStore::initBucket(const std::string& bucket)
     {
         const auto bucketInfo = buckets::getBucketInfo(bucket);
         if (bucketInfo && bucketInfo->versioning != buckets::VersioningState::Enabled)
-            XLOGF(WARN, "Versioning is not enabled on Redis bucket {}. Redis commands will fail until it is enabled", bucket);
+            XLOGF(WARN, "Versioning is not enabled on {} bucket {}. {} commands will fail until it is enabled", protocol, bucket, protocol);
 
         if (bucketInfo && !bucketInfo->redis)
-            XLOGF(WARN, "Marking existing bucket {} as Redis bucket. List elements already in it are not counted", bucket);
+            XLOGF(WARN, "Marking existing bucket {} as {} bucket. List elements already in it are not counted", bucket, protocol);
 
         if (!buckets::setRedis(*bucketId))
         {
-            XLOGF(ERR, "Error marking bucket {} as Redis bucket", bucket);
+            XLOGF(ERR, "Error marking bucket {} as {} bucket", bucket, protocol);
             return false;
         }
         return true;
@@ -1210,22 +1210,22 @@ bool KeyStore::initBucket(const std::string& bucket)
     const auto bucketId = buckets::addBucket(bucket, false);
     if (bucketId < 0)
     {
-        XLOGF(ERR, "Error creating Redis bucket {}", bucket);
+        XLOGF(ERR, "Error creating {} bucket {}", protocol, bucket);
         return false;
     }
 
     if (buckets::setVersioning(bucket, buckets::VersioningState::Enabled) != buckets::SetVersioningResult::Ok)
     {
-        XLOGF(ERR, "Error enabling versioning on Redis bucket {}", bucket);
+        XLOGF(ERR, "Error enabling versioning on {} bucket {}", protocol, bucket);
         return false;
     }
 
     if (!buckets::setRedis(bucketId))
     {
-        XLOGF(ERR, "Error marking bucket {} as Redis bucket", bucket);
+        XLOGF(ERR, "Error marking bucket {} as {} bucket", bucket, protocol);
         return false;
     }
 
-    XLOGF(INFO, "Created Redis bucket {} with versioning enabled", bucket);
+    XLOGF(INFO, "Created {} bucket {} with versioning enabled", protocol, bucket);
     return true;
 }

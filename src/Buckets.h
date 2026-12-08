@@ -13,6 +13,8 @@ namespace buckets
     int64_t addBucket(const std::string_view bucketName, const bool failIfAlreadyExists, const bool objectLockEnabled = false);
 
     bool isValidBucketName(const std::string_view bucketName);
+    // Why bucketName is not a valid bucket name (nullopt if it is valid)
+    std::optional<std::string> bucketNameError(const std::string_view bucketName);
 
     std::optional<int64_t> getBucket(const std::string_view bucketName);
 
