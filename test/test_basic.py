@@ -5730,6 +5730,61 @@ def test_post_form_upload_success_action_status(hs5: Hs5Runner, status: str):
     assert obj["ContentType"] == "image/png"
 
 
+@pytest.mark.parametrize(
+    "field,redirect,query_sep",
+    [
+        ("success_action_redirect", "https://example.com/done", "?"),
+        ("success_action_redirect", "https://example.com/done?a=b", "&"),
+        ("redirect", "http://example.com/done", "?"),
+    ],
+)
+def test_post_form_upload_success_action_redirect(
+    hs5: Hs5Runner, field: str, redirect: str, query_sep: str
+):
+    s3_client = hs5.get_s3_client()
+    bucket = hs5.testbucketname()
+    post = s3_client.generate_presigned_post(
+        Bucket=bucket,
+        Key="dir/redirect.bin",
+        Fields={field: redirect, "success_action_status": "201"},
+        Conditions=[{field: redirect}, {"success_action_status": "201"}],
+    )
+    data = os.urandom(100)
+    form = {**post["fields"], "key": "dir/redirect.bin"}
+    response = requests.post(
+        post["url"],
+        data=form,
+        files={"file": ("redirect.bin", data)},
+        allow_redirects=False,
+    )
+    # Redirect takes precedence over success_action_status
+    assert response.status_code == 303, response.text
+    etag = hashlib.md5(data).hexdigest()
+    assert (
+        response.headers["Location"]
+        == f"{redirect}{query_sep}bucket={bucket}&key=dir%2Fredirect.bin&etag=%22{etag}%22"
+    )
+    obj = s3_client.get_object(Bucket=bucket, Key="dir/redirect.bin")
+    assert obj["Body"].read() == data
+
+
+def test_post_form_upload_success_action_redirect_invalid(hs5: Hs5Runner):
+    """A redirect that is not a http(s) URL is ignored"""
+    s3_client = hs5.get_s3_client()
+    bucket = hs5.testbucketname()
+    post = s3_client.generate_presigned_post(
+        Bucket=bucket,
+        Key="redirect.bin",
+        Fields={"success_action_redirect": "not-a-url"},
+        Conditions=[{"success_action_redirect": "not-a-url"}],
+    )
+    response = _post_upload(
+        post["url"], post["fields"], "redirect.bin", b"data", "text/plain"
+    )
+    assert response.status_code == 204, response.text
+    assert "Location" not in response.headers
+
+
 def test_post_form_upload_signed_policy_v2(hs5: Hs5Runner):
     bucket = hs5.testbucketname()
     s3_client = boto3.client(

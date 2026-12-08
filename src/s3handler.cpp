@@ -8534,10 +8534,25 @@ void S3Handler::finalizePutObject(folly::EventBase* evb, std::shared_ptr<S3Handl
                 std::string postResponseBody;
                 if (request_action == Action::PostObject)
                 {
-                    // Like S3: 204 unless success_action_status is 200 or 201
-                    const auto itStatus = postObjectData->fields.find("success_action_status");
-                    const std::string_view successStatus = itStatus != postObjectData->fields.end() ? std::string_view(itStatus->second) : std::string_view();
-                    if (successStatus == "200")
+                    // Like S3: Redirect if success_action_redirect (or legacy redirect) is a URL,
+                    // otherwise 204 unless success_action_status is 200 or 201
+                    auto field = [this](const std::string& name) -> std::string_view
+                    {
+                        const auto it = postObjectData->fields.find(name);
+                        return it != postObjectData->fields.end() ? std::string_view(it->second) : std::string_view();
+                    };
+                    auto redirect = field("success_action_redirect");
+                    if (redirect.empty())
+                        redirect = field("redirect");
+                    const auto successStatus = field("success_action_status");
+                    if (redirect.starts_with("http://") || redirect.starts_with("https://"))
+                    {
+                        resp.status(303, "See Other");
+                        resp.header(HTTPHeaderCode::HTTP_HEADER_LOCATION,
+                                    fmt::format("{}{}bucket={}&key={}&etag={}", redirect, redirect.find('?') == std::string_view::npos ? '?' : '&',
+                                                uriEscapeUpper<std::string>(buckets::getBucketName(keyInfo.bucketId)), uriEscapeUpper<std::string>(keyInfo.key), uriEscapeUpper<std::string>(etag)));
+                    }
+                    else if (successStatus == "200")
                         resp.status(200, "OK");
                     else if (successStatus == "201")
                     {
