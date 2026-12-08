@@ -6236,7 +6236,7 @@ void S3Handler::deleteObjects()
 
                            // Messages of the change, linked to the delete (marker)
                            std::optional<S3ChangeMessages> changeMessages;
-                           const auto linkChangeMessages = [&self, &changeMessages, &obj, delNewest](std::string versionId) -> std::unique_ptr<SingleFileStorage::SFragInfo>
+                           const auto linkChangeMessages = [&self, &changeMessages, &obj, delNewest](std::string versionId) REQUIRES(self->requestOwner) -> std::unique_ptr<SingleFileStorage::SFragInfo>
                            {
                                if (self->s3ChangesAmqp.server == nullptr)
                                    return nullptr;
@@ -6479,7 +6479,7 @@ void S3Handler::deleteObject(proxygen::HTTPMessage& headers, const bool bypassGo
 
                        // Messages of the change, linked to the delete (marker)
                        std::optional<S3ChangeMessages> changeMessages;
-                       const auto linkChangeMessages = [&self, &changeMessages, delNewest](const bool withVersionId) -> std::unique_ptr<SingleFileStorage::SFragInfo>
+                       const auto linkChangeMessages = [&self, &changeMessages, delNewest](const bool withVersionId) REQUIRES(self->requestOwner) -> std::unique_ptr<SingleFileStorage::SFragInfo>
                        {
                            if (self->s3ChangesAmqp.server == nullptr)
                                return nullptr;
@@ -8792,7 +8792,7 @@ void S3Handler::finalizePutObject(folly::EventBase* evb, std::shared_ptr<S3Handl
                 {
                     // Like S3: Redirect if success_action_redirect (or legacy redirect) is a URL,
                     // otherwise 204 unless success_action_status is 200 or 201
-                    auto field = [this](const std::string& name) -> std::string_view
+                    auto field = [this](const std::string& name) REQUIRES(httpThread) -> std::string_view
                     {
                         const auto it = postObjectData->fields.find(name);
                         return it != postObjectData->fields.end() ? std::string_view(it->second) : std::string_view();

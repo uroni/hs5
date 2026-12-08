@@ -535,7 +535,7 @@ private:
 
     void postObject() REQUIRES(httpThread, requestActive);
     // Sends an error response and finishes a PostObject request
-    void postObjectFail(const uint16_t status, const std::string& statusMsg, const S3ErrorCode code, const std::string_view msg) REQUIRES(httpThread);
+    void postObjectFail(const uint16_t status, const std::string& statusMsg, const S3ErrorCode code, const std::string_view msg) REQUIRES(httpThread, requestActive);
 
     // Parses x-amz-copy-source and checks that accessKey may read the source.
     // Sends an error response and returns nullopt otherwise
