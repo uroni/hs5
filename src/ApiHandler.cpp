@@ -200,10 +200,26 @@ public:
 #undef ADD_API_FUNC
 };
 
-void ApiHandler::init()
+bool ApiHandler::init()
 {
     if (!dao.hasUser())
     {
+        auto initialBuckets = FLAGS_init_create_bucket;
+        if (const auto initialBucketsEnv = getenv("HS5_INIT_CREATE_BUCKET"); initialBucketsEnv != nullptr)
+            initialBuckets = initialBucketsEnv;
+
+        // Checked before initializing anything
+        std::vector<std::string> bucketsToCreate;
+        folly::split(',', initialBuckets, bucketsToCreate, true);
+        for (const auto& bucketName : bucketsToCreate)
+        {
+            if (const auto err = buckets::bucketNameError(bucketName))
+            {
+                XLOGF(ERR, "Invalid initial bucket name '{}': {}", bucketName, *err);
+                return false;
+            }
+        }
+
         sqlgen::ScopedManualCommitWriteTransaction trans(&dao.getDb());
 
         std::string password;
@@ -274,26 +290,11 @@ void ApiHandler::init()
 
         dao.addAccessKey(rootUserId.value(), "Root access key (can access everything)", initRootAccessKey, initSecretAccessKey, 1);
 
-        auto initialBuckets = FLAGS_init_create_bucket;
-        if (const auto initialBucketsEnv = getenv("HS5_INIT_CREATE_BUCKET"); initialBucketsEnv != nullptr)
-            initialBuckets = initialBucketsEnv;
-
-        if (!initialBuckets.empty())
+        if (!bucketsToCreate.empty())
         {
             XLOGF(INFO, "Creating initial buckets from parameters");
-            std::vector<std::string> bucketsToCreate;
-            folly::split(',', initialBuckets, bucketsToCreate, true);
             for (const auto& bucketName : bucketsToCreate)
             {
-                if (bucketName.empty())
-                    continue;
-
-                if (const auto err = buckets::bucketNameError(bucketName))
-                {
-                    XLOGF(WARNING, "Invalid bucket name '{}': {}. Skipping creation of this bucket.", bucketName, *err);
-                    continue;
-                }
-
                 buckets::addBucket(bucketName, false);
                 XLOGF(INFO, "Created initial bucket {}", bucketName);
             }
@@ -308,6 +309,7 @@ void ApiHandler::init()
     {
         XLOGF(DBG, "Found user in db. Not initializing.");
     }
+    return true;
 }
 
 ApiHandler::ApiHandler(SingleFileStorage& sfs)

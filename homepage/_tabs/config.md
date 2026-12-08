@@ -51,7 +51,7 @@ LOGLEVEL=info
 | `SERVER_IP` | string | `0.0.0.0` | Address/hostname HS5 binds to. |
 | <code class="language-plaintext highlighter-rouge">INIT_<wbr>ROOT_<wbr>ACCESS_<wbr>KEY</code> | string | `root` | Initial root access key name on first startup. |
 | `INIT_ROOT_PASSWORD` | string | auto-generated if unset | Initial root password on first startup. |
-| `INIT_CREATE_BUCKET` | string | empty | Comma-separated list of buckets to create at startup. |
+| `INIT_CREATE_BUCKET` | string | empty | Comma-separated list of buckets to create on the first start (when the root user is created). Startup fails if a name is not a valid bucket name. |
 | `MANUAL_COMMIT` | boolean | `false` | Enable manual commit mode. Accepted true values: `true`, `yes`, `on`, `1`. |
 | `COMMIT_AFTER_MS` | integer (ms) | `30000` | In manual commit mode, automatically commit after this delay. Use `0` to disable auto-commit. |
 | <code class="language-plaintext highlighter-rouge">COMMIT_<wbr>MAX_<wbr>DEFER_<wbr>MS</code> | integer (ms) | `10` | Requested commits are deferred while modifications are queued, so they are committed together. This is the maximum deferral under continuous load. Low values (below about 10 ms) cause more commits and lower throughput with concurrent writers. |

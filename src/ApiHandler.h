@@ -107,7 +107,7 @@ public:
 
     ApiResponse runRequest() REQUIRES(requestOwner);
 
-    static void init();
+    static bool init();
 
 private:
     Api::AddUserResp addUser(const Api::AddUserParams& params, const ApiSessionStorage& sessionStorage);

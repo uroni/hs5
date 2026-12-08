@@ -265,7 +265,8 @@ int realMain(int argc, char* argv[])
     try
     {
         DbDao::init();
-        ApiHandler::init();
+        if (!ApiHandler::init())
+            return 1;
         refreshAuthCache();
         buckets::refreshBucketCache();
     }
