@@ -161,7 +161,8 @@ ConfigResult readConfigFile(const std::string& fn)
         { "AMQP_MEMORY_MAX_MB", "amqp_memory_max_mb" },
         { "AMQP_FLOW_QUEUE_BACKLOG", "amqp_flow_queue_backlog" },
         { "AMQP_FLOW_STORAGE_QUEUE_HIGH", "amqp_flow_storage_queue_high" },
-        { "AMQP_FLOW_STORAGE_QUEUE_LOW", "amqp_flow_storage_queue_low" }
+        { "AMQP_FLOW_STORAGE_QUEUE_LOW", "amqp_flow_storage_queue_low" },
+        { "POST_S3_CHANGES_TO_AMQP_QUEUES", "post_s3_changes_to_amqp_queues" }
     };
 
     for (const auto& [key, val] : settings)
@@ -253,7 +254,8 @@ ConfigResult readConfigEnv(const std::set<std::string>& alreadySetArgs)
         { "HS5_AMQP_MEMORY_MAX_MB", "amqp_memory_max_mb" },
         { "HS5_AMQP_FLOW_QUEUE_BACKLOG", "amqp_flow_queue_backlog" },
         { "HS5_AMQP_FLOW_STORAGE_QUEUE_HIGH", "amqp_flow_storage_queue_high" },
-        { "HS5_AMQP_FLOW_STORAGE_QUEUE_LOW", "amqp_flow_storage_queue_low" }
+        { "HS5_AMQP_FLOW_STORAGE_QUEUE_LOW", "amqp_flow_storage_queue_low" },
+        { "HS5_POST_S3_CHANGES_TO_AMQP_QUEUES", "post_s3_changes_to_amqp_queues" }
     };
 
     for (const auto& [envKey, argKey] : configMapping)
@@ -403,6 +405,19 @@ int actionRun(std::vector<std::string> args)
     TCLAP::ValueArg<std::string> redisBucketArg("", "redis-bucket",
                                                 "Bucket storing the Redis keys. Created with versioning enabled if it does not exist (default redis)",
                                                 false, "redis", "bucket", cmd);
+
+    TCLAP::ValueArg<int> amqpPortArg("", "amqp-port",
+                                     "Port to listen on for AMQP 0-9-1 connections (default -1, disabled)",
+                                     false, -1, "port number", cmd);
+
+    TCLAP::ValueArg<std::string> amqpBucketArg("", "amqp-bucket",
+                                               "Bucket storing the AMQP queues and messages. Created with versioning enabled if it does not exist (default amqp)",
+                                               false, "amqp", "bucket", cmd);
+
+    TCLAP::ValueArg<std::string> postS3ChangesToAmqpQueuesArg("", "post-s3-changes-to-amqp-queues",
+                                                              "Comma-separated list of AMQP queues (in vhost /, declared if they do not exist) to post S3 changes "
+                                                              "(S3 event notifications) to. Requires the AMQP server (default none)",
+                                                              false, "", "queues", cmd);
 
     std::vector<std::string> realArgs;
     realArgs.push_back(args[0]);
@@ -589,6 +604,24 @@ int actionRun(std::vector<std::string> args)
     {
         realArgs.push_back("--redis_bucket");
         realArgs.push_back(redisBucketArg.getValue());
+    }
+
+    if (!alreadySetArgs.contains("--amqp_port") && amqpPortArg.isSet())
+    {
+        realArgs.push_back("--amqp_port");
+        realArgs.push_back(std::to_string(amqpPortArg.getValue()));
+    }
+
+    if (!alreadySetArgs.contains("--amqp_bucket") && amqpBucketArg.isSet())
+    {
+        realArgs.push_back("--amqp_bucket");
+        realArgs.push_back(amqpBucketArg.getValue());
+    }
+
+    if (!alreadySetArgs.contains("--post_s3_changes_to_amqp_queues") && postS3ChangesToAmqpQueuesArg.isSet())
+    {
+        realArgs.push_back("--post_s3_changes_to_amqp_queues");
+        realArgs.push_back(postS3ChangesToAmqpQueuesArg.getValue());
     }
 
     if (duckDbUi.getValue())

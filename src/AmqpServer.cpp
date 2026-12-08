@@ -3817,6 +3817,77 @@ void AmqpServer::deadLetter(const std::shared_ptr<Queue>& queue, const std::stri
         dispatch(target);
 }
 
+std::shared_ptr<AmqpServer::Queue> AmqpServer::declareServerQueue(const std::string& vhost, const std::string& name)
+{
+    std::string queueName = name;
+    uint32_t messageCount, consumerCount;
+    if (auto err = declareQueue(0, vhost, queueName, false, true, false, false, std::string(), messageCount, consumerCount))
+    {
+        XLOGF(ERR, "Error declaring AMQP queue '{}' in vhost '{}': {}", name, vhost, err->text);
+        return nullptr;
+    }
+    std::optional<Error> err;
+    auto queue = findQueue(0, vhost, name, err);
+    if (!queue)
+        XLOGF(ERR, "AMQP queue '{}' in vhost '{}' not found after declaring it", name, vhost);
+    return queue;
+}
+
+std::unique_ptr<SingleFileStorage::SFragInfo> AmqpServer::prepareLinkedPublish(const std::shared_ptr<Queue>& queue, const std::string& contentType,
+                                                                               const std::string_view body)
+{
+    {
+        std::scoped_lock qlock(queue->mutex);
+        if (queue->deleted)
+            return nullptr;
+    }
+    const auto version = queue->nextVersion.fetch_add(1, std::memory_order_relaxed);
+
+    BasicProps basic;
+    basic.contentType = contentType;
+    basic.deliveryMode = 2;
+    basic.timestamp = static_cast<uint64_t>(nowMs() / 1000);
+    // Like published to the default exchange
+    const auto meta = serializeMessageMeta("", queue->name, serializeBasicProps(basic), nowMs());
+
+    KeyStore::PreparedValue prepared(store.sfs);
+    const auto rc = store.prepareValue(bucketId, queue->key, ValueArg{ .data = body }, listContentType(), std::nullopt, prepared, &meta);
+    if (rc != 0)
+    {
+        XLOGF(WARN, "Error storing AMQP message for queue {}: {}", queue->name, rc);
+        return nullptr;
+    }
+
+    const auto& extents = prepared.extents;
+    auto frag = std::make_unique<SingleFileStorage::SFragInfo>(extents.empty() ? 0 : extents[0].data_file_offset, extents.empty() ? 0 : extents[0].len);
+    for (size_t i = 1; i < extents.size(); ++i)
+        frag->extra_exts.emplace_back(extents[i].data_file_offset, extents[i].len);
+    frag->action = SingleFileStorage::FragAction::Add;
+    frag->fn = make_key(queue->key, bucketId, version);
+    frag->last_modified = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    frag->md5sum = std::move(prepared.metadata);
+    // Owned by the frag info now
+    prepared.extents.clear();
+    return frag;
+}
+
+void AmqpServer::linkedPublishApplied(const std::shared_ptr<Queue>& queue, const std::string& fn)
+{
+    const auto version = extractKeyInfoView(fn).version;
+    {
+        std::scoped_lock qlock(queue->mutex);
+        if (queue->deleted)
+        {
+            // Like storeMessage
+            bool deleted;
+            store.deleteVersion(bucketId, queue->key, version, false, deleted);
+            return;
+        }
+        queue->ready.push_back(Msg{ .version = version, .redelivered = false, .deliveryCount = 0, .expiresAt = queue->messageTtlMs ? nowMs() + *queue->messageTtlMs : 0, .persistent = queue->durable });
+    }
+    dispatch(queue);
+}
+
 void AmqpServer::connectionClosed(const int64_t connId)
 {
     std::vector<std::shared_ptr<Queue>> exclusive;

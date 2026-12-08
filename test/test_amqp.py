@@ -1,5 +1,6 @@
 # Copyright Martin Raiber. All Rights Reserved.
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import json
 import threading
 import time
 
@@ -9,7 +10,10 @@ import pika.adapters.blocking_connection
 import pika.exceptions
 import pika.spec
 import pytest
+import requests
 
+from botocore.exceptions import ClientError
+from pathlib import Path
 from typing import Optional
 
 from hs5_fixture import Hs5Runner, hs5_amqp
@@ -853,3 +857,172 @@ def test_amqp_dead_lettering_large(hs5_amqp: Hs5Runner):
     assert body1 == expired
     assert get_body(ch, "dead_big2") == expired
     conn.close()
+
+
+def test_amqp_s3_changes(tmp_path: Path, testrun_uid: str):
+    # S3 changes are posted as S3 event notifications to the (declared) queues
+    runner = Hs5Runner(
+        tmp_path,
+        data_file_size_limit_mb=100,
+        testrun_uid=testrun_uid,
+        with_amqp=True,
+        extra_args=["--post_s3_changes_to_amqp_queues", "s3events, s3events2"],
+    )
+    try:
+        s3 = runner.get_s3_client()
+        bucket = runner.testbucketname()
+        conn = connect(runner)
+        ch = conn.channel()
+
+        def next_record(queue="s3events", expected_bucket=bucket) -> dict:
+            method, props, body = get_msg(ch, queue, auto_ack=True)
+            assert props.content_type == "application/json"
+            assert props.delivery_mode == 2
+            records = json.loads(body)["Records"]
+            assert len(records) == 1
+            rec = records[0]
+            # Fields of S3 event notifications
+            assert rec.keys() == {
+                "eventVersion",
+                "eventSource",
+                "awsRegion",
+                "eventTime",
+                "eventName",
+                "userIdentity",
+                "requestParameters",
+                "responseElements",
+                "s3",
+            }
+            assert rec["eventSource"] == "aws:s3"
+            assert rec["userIdentity"]["principalId"] == "root"
+            assert rec["requestParameters"]["sourceIPAddress"] == "127.0.0.1"
+            s3rec = rec["s3"]
+            assert s3rec.keys() == {
+                "s3SchemaVersion",
+                "configurationId",
+                "bucket",
+                "object",
+            }
+            assert s3rec["configurationId"] == queue
+            assert s3rec["bucket"]["name"] == expected_bucket
+            assert s3rec["bucket"]["arn"] == f"arn:aws:s3:::{expected_bucket}"
+            assert {"key", "sequencer"} <= s3rec["object"].keys()
+            return rec
+
+        res = s3.put_object(Bucket=bucket, Key="dir/a b+c.txt", Body=b"hello")
+        rec = next_record()
+        assert rec["eventName"] == "ObjectCreated:Put"
+        obj = rec["s3"]["object"]
+        # Like application/x-www-form-urlencoded (space as '+'), keeping '/'
+        assert obj["key"] == "dir/a+b%2Bc.txt"
+        assert obj["size"] == 5
+        assert obj["eTag"] == res["ETag"].strip('"')
+        # Posted to both queues
+        assert next_record("s3events2")["eventName"] == "ObjectCreated:Put"
+
+        # No messages if the change is not applied (match condition not met)
+        with pytest.raises(ClientError):
+            s3.put_object(
+                Bucket=bucket, Key="dir/a b+c.txt", Body=b"x", IfNoneMatch="*"
+            )
+        assert ch.basic_get("s3events") == (None, None, None)
+        assert ch.basic_get("s3events2") == (None, None, None)
+
+        # POST (form) upload with a signed policy (access key from the policy)
+        post = s3.generate_presigned_post(Bucket=bucket, Key="post ${filename}")
+        res = requests.post(
+            post["url"],
+            data=post["fields"],
+            files={"file": ("up+load.txt", b"posted")},
+        )
+        res.raise_for_status()
+        rec = next_record()
+        assert rec["eventName"] == "ObjectCreated:Post"
+        obj = rec["s3"]["object"]
+        assert obj["key"] == "post+up%2Bload.txt"
+        assert obj["size"] == 6
+        assert obj["eTag"] == s3.head_object(Bucket=bucket, Key="post up+load.txt")[
+            "ETag"
+        ].strip('"')
+        assert next_record("s3events2")["eventName"] == "ObjectCreated:Post"
+        s3.delete_object(Bucket=bucket, Key="post up+load.txt")
+        assert next_record()["eventName"] == "ObjectRemoved:Delete"
+        next_record("s3events2")
+
+        s3.copy_object(
+            Bucket=bucket,
+            Key="copy",
+            CopySource={"Bucket": bucket, "Key": "dir/a b+c.txt"},
+        )
+        rec = next_record()
+        assert rec["eventName"] == "ObjectCreated:Copy"
+        assert rec["s3"]["object"]["key"] == "copy"
+        assert rec["s3"]["object"]["size"] == 5
+
+        upload = s3.create_multipart_upload(Bucket=bucket, Key="mp")
+        part_size = 5 * 1024 * 1024
+        parts = []
+        for i in range(1, 3):
+            r = s3.upload_part(
+                Bucket=bucket,
+                Key="mp",
+                PartNumber=i,
+                UploadId=upload["UploadId"],
+                Body=b"x" * part_size,
+            )
+            parts.append({"PartNumber": i, "ETag": r["ETag"]})
+        res = s3.complete_multipart_upload(
+            Bucket=bucket,
+            Key="mp",
+            UploadId=upload["UploadId"],
+            MultipartUpload={"Parts": parts},
+        )
+        # Parts are no changes
+        rec = next_record()
+        assert rec["eventName"] == "ObjectCreated:CompleteMultipartUpload"
+        assert rec["s3"]["object"]["size"] == 2 * part_size
+        assert rec["s3"]["object"]["eTag"] == res["ETag"].strip('"')
+
+        s3.delete_object(Bucket=bucket, Key="copy")
+        rec = next_record()
+        assert rec["eventName"] == "ObjectRemoved:Delete"
+        assert rec["s3"]["object"]["key"] == "copy"
+
+        s3.delete_objects(
+            Bucket=bucket,
+            Delete={"Objects": [{"Key": "mp"}, {"Key": "dir/a b+c.txt"}]},
+        )
+        keys = [next_record()["s3"]["object"]["key"] for _ in range(2)]
+        assert keys == ["mp", "dir/a+b%2Bc.txt"]
+        assert ch.basic_get("s3events") == (None, None, None)
+
+        # Versioned bucket
+        vbucket = bucket + "-ver"
+        s3.create_bucket(Bucket=vbucket)
+        s3.put_bucket_versioning(
+            Bucket=vbucket, VersioningConfiguration={"Status": "Enabled"}
+        )
+        res = s3.put_object(Bucket=vbucket, Key="v", Body=b"1")
+        rec = next_record(expected_bucket=vbucket)
+        assert rec["s3"]["object"]["versionId"] == res["VersionId"]
+        res = s3.delete_object(Bucket=vbucket, Key="v")
+        rec = next_record(expected_bucket=vbucket)
+        assert rec["eventName"] == "ObjectRemoved:DeleteMarkerCreated"
+        assert rec["s3"]["object"]["versionId"] == res["VersionId"]
+        s3.delete_object(Bucket=vbucket, Key="v", VersionId=res["VersionId"])
+        rec = next_record(expected_bucket=vbucket)
+        assert rec["eventName"] == "ObjectRemoved:Delete"
+        assert rec["s3"]["object"]["versionId"] == res["VersionId"]
+        conn.close()
+
+        # Messages are committed with the S3 change (restart() kills the server)
+        s3.put_object(Bucket=bucket, Key="durable", Body=b"d")
+        runner.restart()
+        conn = connect(runner)
+        ch = conn.channel()
+        rec = next_record()
+        assert rec["eventName"] == "ObjectCreated:Put"
+        assert rec["s3"]["object"]["key"] == "durable"
+        conn.close()
+    finally:
+        runner.stop(cleanup=True, kill=False)

@@ -61,6 +61,23 @@ public:
     // Closes all connections and waits for running tasks to finish
     void stop() EXCLUDES(connectionsMutex, tasksMutex);
 
+    struct Queue;
+
+    // Declares the durable queue name in vhost if it does not exist (for messages published by the server itself).
+    // Returns nullptr on error
+    std::shared_ptr<Queue> declareServerQueue(const std::string& vhost, const std::string& name) EXCLUDES(mutex);
+
+    // Publishing a message from the server itself (not a client, e.g. S3 change notifications) to queue (from
+    // declareServerQueue, like via the default exchange), linked to a storage change: Stores the message data and
+    // returns the frag info adding the message, to be linked to the storage change (so it is added in the same commit,
+    // and only if the change is applied). The message is persistent (delivery mode 2). Returns nullptr on error or if
+    // the queue was deleted
+    std::unique_ptr<SingleFileStorage::SFragInfo> prepareLinkedPublish(const std::shared_ptr<Queue>& queue, const std::string& contentType,
+                                                                       std::string_view body);
+    // The storage change the message added by the frag info with fn (from prepareLinkedPublish for queue) was linked
+    // to was applied: Makes the message ready for delivery
+    void linkedPublishApplied(const std::shared_ptr<Queue>& queue, const std::string& fn);
+
     // Copy of a small message kept in memory, so it is delivered without reading it from storage. Shared by the
     // queues the message was routed to. Accounted in memoryBytes (released on destruction)
     struct MemoryMessage

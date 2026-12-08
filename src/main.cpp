@@ -86,6 +86,7 @@ DEFINE_int32(max_put_buffer_size, 1 * 1024 * 1024, "Max read buffer size for HTT
 DEFINE_int32(redis_port, -1, "Port to listen on with Redis protocol (-1 if disabled)");
 DEFINE_string(redis_bucket, "redis", "Bucket storing the Redis keys (created with versioning enabled if it does not exist)");
 DEFINE_int32(amqp_port, -1, "Port to listen on with AMQP 0-9-1 (-1 if disabled)");
+DEFINE_string(post_s3_changes_to_amqp_queues, "", "Comma-separated list of AMQP queues (in vhost /, declared if they do not exist) to post S3 changes (S3 event notifications) to");
 DEFINE_string(amqp_bucket, "amqp", "Bucket storing the AMQP queues and messages (created with versioning enabled if it does not exist)");
 
 namespace
@@ -95,13 +96,12 @@ namespace
     class S3HandlerFactory : public proxygen::RequestHandlerFactory
     {
         SingleFileStorage& sfs;
+        const S3ChangesAmqp& s3ChangesAmqp;
 
     public:
-        S3HandlerFactory(SingleFileStorage& sfs)
-            : sfs(sfs)
+        S3HandlerFactory(SingleFileStorage& sfs, const S3ChangesAmqp& s3ChangesAmqp)
+            : sfs(sfs), s3ChangesAmqp(s3ChangesAmqp)
         {
-            sfs.start_thread(sfs.get_transid() + 1);
-            sfs.wait_for_wal_startup_finished();
         }
 
         void onServerStart(folly::EventBase* /*evb*/) noexcept override
@@ -164,7 +164,7 @@ namespace
                 isStaticFile(path))
                 return new StaticHandler();
 
-            return new S3Handler(sfs, FLAGS_server_url);
+            return new S3Handler(sfs, FLAGS_server_url, s3ChangesAmqp);
         }
 
         SingleFileStorage& getSfs()
@@ -340,22 +340,19 @@ int realMain(int argc, char* argv[])
         return 1;
     if (FLAGS_amqp_port != -1 && !KeyStore::initBucket(FLAGS_amqp_bucket))
         return 1;
+    if (!FLAGS_post_s3_changes_to_amqp_queues.empty() && FLAGS_amqp_port == -1)
+    {
+        XLOGF(ERR, "Posting S3 changes to AMQP queues (--post_s3_changes_to_amqp_queues) requires the AMQP server (--amqp_port)");
+        return 1;
+    }
 
     if (buckets::hasRedisBucket())
         KeyStore::setupCounters(sfsoptions);
 
     SingleFileStorage sfs(sfsoptions);
 
-    proxygen::HTTPServerOptions options;
-    options.threads = static_cast<size_t>(FLAGS_http_worker_threads);
-    options.idleTimeout = 60s;
-    options.shutdownOn = { SIGINT, SIGTERM };
-    options.enableContentCompression = false;
-    options.handlerFactories =
-        proxygen::RequestHandlerChain().addThen<S3HandlerFactory>(sfs).build();
-
-    server = std::make_unique<proxygen::HTTPServer>(std::move(options));
-    server->bind(IPs);
+    sfs.start_thread(sfs.get_transid() + 1);
+    sfs.wait_for_wal_startup_finished();
 
     std::unique_ptr<KeyStore> redisStore;
     std::unique_ptr<RedisServer> redisServer;
@@ -373,6 +370,8 @@ int realMain(int argc, char* argv[])
 
     std::unique_ptr<KeyStore> amqpStore;
     std::unique_ptr<AmqpServer> amqpServer;
+    // AMQP queues the S3 handlers post S3 changes to
+    S3ChangesAmqp s3ChangesAmqp;
     if (FLAGS_amqp_port != -1)
     {
         // Shares the store if it uses the same bucket as the Redis server
@@ -388,7 +387,20 @@ int realMain(int argc, char* argv[])
                                                                  : static_cast<size_t>(folly::hardware_concurrency());
         if (!amqpServer->start(FLAGS_ip, FLAGS_amqp_port, amqpIoThreads))
             return 1;
+        if (!s3ChangesAmqp.init(*amqpServer, FLAGS_post_s3_changes_to_amqp_queues))
+            return 1;
     }
+
+    proxygen::HTTPServerOptions options;
+    options.threads = static_cast<size_t>(FLAGS_http_worker_threads);
+    options.idleTimeout = 60s;
+    options.shutdownOn = { SIGINT, SIGTERM };
+    options.enableContentCompression = false;
+    options.handlerFactories =
+        proxygen::RequestHandlerChain().addThen<S3HandlerFactory>(sfs, s3ChangesAmqp).build();
+
+    server = std::make_unique<proxygen::HTTPServer>(std::move(options));
+    server->bind(IPs);
 
     for (const auto& ip : IPs)
     {

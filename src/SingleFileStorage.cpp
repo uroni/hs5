@@ -1568,7 +1568,7 @@ void SingleFileStorage::handle_mmap_read_error(void* addr)
 
 int SingleFileStorage::write(const std::string& fn, const char* data,
                              size_t data_size, const size_t data_alloc_size, int64_t last_modified, const std::string_view md5sum,
-                             bool no_del_old, bool is_fragment, MatchInfo* match_info)
+                             bool no_del_old, bool is_fragment, MatchInfo* match_info, std::unique_ptr<SFragInfo> linked)
 {
     if (is_dead)
     {
@@ -1576,9 +1576,12 @@ int SingleFileStorage::write(const std::string& fn, const char* data,
     }
 
     if (fn.size() > c_max_path)
+    {
+        free_linked_extents(linked.get());
         return EINVAL;
+    }
 
-    return write_int(fn, data, data_size, data_alloc_size, last_modified, md5sum, true, no_del_old, match_info);
+    return write_int(fn, data, data_size, data_alloc_size, last_modified, md5sum, true, no_del_old, match_info, std::move(linked));
 }
 
 int64_t SingleFileStorage::get_transid(int64_t disk_id)
@@ -2264,8 +2267,10 @@ int SingleFileStorage::write_finalize(const std::string& fn, const std::vector<E
 
 int SingleFileStorage::write_int(const std::string& fn, const char* data,
                                  size_t data_size, const size_t data_alloc_size, int64_t last_modified, const std::string_view md5sum, bool allow_defrag_lock,
-                                 bool no_del_old, MatchInfo* match_info)
+                                 bool no_del_old, MatchInfo* match_info, std::unique_ptr<SFragInfo> linked)
 {
+    SCOPE_EXIT { free_linked_extents(linked.get()); };
+
     std::string cfn = fn;
 
     std::vector<Ext> extents;
@@ -2456,10 +2461,12 @@ int SingleFileStorage::write_int(const std::string& fn, const char* data,
     curr_frag.fn = cfn;
     curr_frag.last_modified = last_modified;
     curr_frag.md5sum = md5sum;
+    curr_frag.linked = std::move(linked);
     if (match_info)
         curr_frag.commit_info = &commit_info;
 
     incr_commit_item(cfn);
+    queue_linked(curr_frag);
 
     commit_queue.push_back(std::move(curr_frag));
 
@@ -4607,6 +4614,25 @@ void SingleFileStorage::wait_startup_finished(std::unique_lock<std::mutex>& lock
 {
     cond.wait(lock, [this]
               { return startup_finished; });
+}
+
+bool SingleFileStorage::is_linked_add_with_data(const SFragInfo& frag_info)
+{
+    return (frag_info.action == FragAction::Add || frag_info.action == FragAction::AddNoDelOld) && frag_info.len > 0;
+}
+
+void SingleFileStorage::free_linked_extents(const SFragInfo* linked)
+{
+    for (; linked != nullptr; linked = linked->linked.get())
+    {
+        if (!is_linked_add_with_data(*linked))
+            continue;
+        std::vector<Ext> extents;
+        extents.emplace_back(0, linked->offset, linked->len);
+        for (const auto& ext : linked->extra_exts)
+            extents.emplace_back(0, ext.offset, ext.len);
+        free_extents(extents);
+    }
 }
 
 void SingleFileStorage::free_extents(const std::vector<Ext>& extents)
@@ -7622,7 +7648,13 @@ void SingleFileStorage::operator()()
                             decr_commit_item(linked->fn);
                         }
 
-                        linked = std::move(linked->linked);
+                        auto next = std::move(linked->linked);
+                        if (is_linked_add_with_data(*linked))
+                        {
+                            linked->action = FragAction::FreeExtents;
+                            callback_queue.push_back(std::move(*linked));
+                        }
+                        linked = std::move(next);
                     }
 
                     if (!lock.owns_lock())

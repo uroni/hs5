@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Action.h"
+#include "AmqpServer.h"
 #include "ApiHandler.h"
 #include "Buckets.h"
 #include "ObjMetadata.h"
@@ -144,6 +145,19 @@ std::vector<MultiPartDownloadData::PartExt> parsePartExts(CRData& rdata);
 std::vector<MultiPartDownloadData::PartExt> addPartExt(std::vector<MultiPartDownloadData::PartExt> parts, const int64_t partSize, const int partNum);
 std::string serializePartExts(const ParsePartRes& partRes);
 
+// AMQP queues (in the default vhost) S3 changes are posted to
+struct S3ChangesAmqp
+{
+    // nullptr if S3 changes are not posted
+    AmqpServer* server = nullptr;
+    // Looked up at startup
+    std::vector<std::shared_ptr<AmqpServer::Queue>> queues;
+
+    // Uses the queues of the comma-separated queueNames (declared if they do not exist). Returns false if declaring a
+    // queue failed
+    bool init(AmqpServer& amqpServer, std::string_view queueNames);
+};
+
 std::string make_key(const std::string_view key, const int64_t bucketId, const int64_t version);
 std::string make_key(const KeyInfo& keyInfo);
 KeyInfoView extractKeyInfoView(const std::string_view key);
@@ -185,7 +199,8 @@ const char metadata_modify_counter_tail = 4;
 class S3Handler : public proxygen::RequestHandler, public proxygen::RFC1867Codec::Callback
 {
 public:
-    S3Handler(SingleFileStorage& sfs, const std::string& serverUrl) : _sfs(sfs), self(this), serverUrl(serverUrl) {}
+    S3Handler(SingleFileStorage& sfs, const std::string& serverUrl, const S3ChangesAmqp& s3ChangesAmqp)
+        : _sfs(sfs), self(this), serverUrl(serverUrl), s3ChangesAmqp(s3ChangesAmqp) {}
 
     void
     onRequest(std::unique_ptr<proxygen::HTTPMessage> headers) noexcept override;
@@ -385,6 +400,8 @@ public:
 
     void sigCheckOk();
     void sigCheckFailed();
+    // Access key the request was authenticated with (recorded if S3 changes are posted)
+    void setRequestAccessKey(std::string accessKey);
 
     // multipart/form-data parsing callbacks
     virtual int onFieldStart(const std::string& name,
@@ -555,6 +572,9 @@ private:
     }
 
     KeyInfo keyInfo GUARDED_BY(requestOwner);
+    // Access key the request was authenticated with and client IP (only set if S3 changes are posted)
+    std::string requestAccessKey GUARDED_BY(requestOwner);
+    std::string requestSourceIp GUARDED_BY(requestOwner);
     std::atomic<bool> paused_{ false };
 
     // Role held while running on the HTTP thread of this request
@@ -743,6 +763,8 @@ private:
     std::string bodyData GUARDED_BY(requestOwner);
 
     const std::string serverUrl;
+    // Outlives the handler
+    const S3ChangesAmqp& s3ChangesAmqp;
 
     std::unique_ptr<SingleFileStorage::MatchInfo> matchInfo GUARDED_BY(requestOwner);
     std::unique_ptr<MultiPartUploadData> multiPartUploadData GUARDED_BY(requestOwner);

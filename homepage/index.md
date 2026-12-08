@@ -152,3 +152,5 @@ For higher write throughput you can run HS5 in [manual commit mode](#manual-comm
 
 If `AMQP_PORT` is set, a bucket named `amqp` (configurable) stores items queued via the AMQP 0-9-1/RabbitMQ protocol on that port. As credentials use the same as if you would access it via S3.
 The main reason to use this is that it allows for durable storage of large queued items.
+
+With `POST_S3_CHANGES_TO_AMQP_QUEUES` set to a comma-separated list of queues, S3 changes (object created, object removed) are posted to these queues as [S3 event notifications](https://docs.aws.amazon.com/AmazonS3/latest/userguide/notification-content-structure.html).
