@@ -5702,6 +5702,7 @@ def test_post_form_upload_user_metadata(hs5: Hs5Runner):
         s3_client.head_object(Bucket=bucket, Key="meta-big.bin")
     assert e.value.response.get("Error", {}).get("Code") == "404"
 
+
 @pytest.mark.parametrize("status", ["200", "201", "204"])
 def test_post_form_upload_success_action_status(hs5: Hs5Runner, status: str):
     s3_client = hs5.get_s3_client()

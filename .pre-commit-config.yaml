@@ -1,18 +1,16 @@
-# Formats only the changed lines. Enable with: pre-commit install
+# Formats whole files, matching the CI format-check job. Enable with: pre-commit install
 repos:
-  - repo: https://github.com/akaihola/darker
-    rev: v3.0.0
+  - repo: https://github.com/psf/black-pre-commit-mirror
+    rev: 25.1.0
     hooks:
-      - id: darker
-        additional_dependencies: [black==25.1.0]
+      - id: black
         exclude: ^test/hs5_api_client/
 
   - repo: local
     hooks:
-      - id: git-clang-format
-        name: git-clang-format
-        entry: git-clang-format HEAD --
+      - id: clang-format
+        name: clang-format
+        entry: clang-format -i
         language: python
         additional_dependencies: [clang-format==18.1.8]
         files: ^src/[^/]+\.(cpp|h)$
-        require_serial: true
