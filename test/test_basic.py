@@ -5785,6 +5785,144 @@ def test_post_form_upload_success_action_redirect_invalid(hs5: Hs5Runner):
     assert "Location" not in response.headers
 
 
+def _checksum_b64(algorithm: str, data: bytes) -> str:
+    from awscrt.checksums import crc32, crc32c, crc64nvme
+
+    if algorithm == "SHA256":
+        digest = hashlib.sha256(data).digest()
+    elif algorithm == "SHA1":
+        digest = hashlib.sha1(data).digest()
+    elif algorithm == "CRC32":
+        digest = crc32(data).to_bytes(4, byteorder="big")
+    elif algorithm == "CRC32C":
+        digest = crc32c(data).to_bytes(4, byteorder="big")
+    else:
+        assert algorithm == "CRC64NVME"
+        digest = crc64nvme(data).to_bytes(8, byteorder="big")
+    return base64.b64encode(digest).decode()
+
+
+def _checksum_post(hs5: Hs5Runner, key: str, fields: dict[str, str]) -> dict[str, str]:
+    """Presigned POST with conditions for the given (checksum) fields"""
+    return hs5.get_s3_client().generate_presigned_post(
+        Bucket=hs5.testbucketname(),
+        Key=key,
+        Fields=fields,
+        Conditions=[{name: value} for name, value in fields.items()],
+    )["fields"]
+
+
+@pytest.mark.parametrize("with_algorithm_field", [True, False])
+@pytest.mark.parametrize(
+    "algorithm", ["SHA256", "SHA1", "CRC32", "CRC32C", "CRC64NVME"]
+)
+def test_post_form_upload_checksum(
+    hs5: Hs5Runner, algorithm: str, with_algorithm_field: bool
+):
+    """x-amz-checksum-algorithm is optional"""
+    s3_client = hs5.get_s3_client()
+    bucket = hs5.testbucketname()
+    url = f"{hs5.get_url()}/{bucket}"
+    data = os.urandom(300 * 1024)
+    checksum = _checksum_b64(algorithm, data)
+    field = f"x-amz-checksum-{algorithm.lower()}"
+
+    alg_field = {"x-amz-checksum-algorithm": algorithm} if with_algorithm_field else {}
+    fields = _checksum_post(hs5, "cksum.bin", {**alg_field, field: checksum})
+    response = _post_upload(url, fields, "cksum.bin", data, "text/plain")
+    assert response.status_code == 204, response.text
+
+    obj = s3_client.get_object(Bucket=bucket, Key="cksum.bin", ChecksumMode="ENABLED")
+    assert obj["Body"].read() == data
+    assert obj.get(f"Checksum{algorithm}") == checksum
+
+    # Checksum of other data
+    fields = _checksum_post(
+        hs5,
+        "cksum-bad.bin",
+        {**alg_field, field: _checksum_b64(algorithm, b"other")},
+    )
+    response = _post_upload(url, fields, "cksum-bad.bin", data, "text/plain")
+    assert response.status_code == 400, response.text
+    with pytest.raises(ClientError) as e:
+        s3_client.head_object(Bucket=bucket, Key="cksum-bad.bin")
+    assert e.value.response.get("Error", {}).get("Code") == "404"
+
+
+def test_post_form_upload_checksum_invalid(hs5: Hs5Runner):
+    s3_client = hs5.get_s3_client()
+    bucket = hs5.testbucketname()
+    url = f"{hs5.get_url()}/{bucket}"
+    data = b"checksummed data"
+    checksum = _checksum_b64("SHA256", data)
+
+    def upload(fields: dict[str, str]) -> requests.Response:
+        return _post_upload(
+            url,
+            _checksum_post(hs5, "cksum.bin", fields),
+            "cksum.bin",
+            data,
+            "text/plain",
+        )
+
+    # More than one checksum field
+    response = upload(
+        {
+            "x-amz-checksum-crc32": _checksum_b64("CRC32", data),
+            "x-amz-checksum-sha256": checksum,
+        }
+    )
+    assert response.status_code == 400, response.text
+    assert "single x-amz-checksum- field" in response.text
+
+    # Algorithm field without checksum field
+    response = upload({"x-amz-checksum-algorithm": "SHA256"})
+    assert response.status_code == 400, response.text
+
+    # Algorithm and checksum field do not match
+    response = upload(
+        {"x-amz-checksum-algorithm": "CRC32", "x-amz-checksum-sha256": checksum}
+    )
+    assert response.status_code == 400, response.text
+
+    # Unsupported algorithm
+    response = upload(
+        {"x-amz-checksum-algorithm": "MD5", "x-amz-checksum-md5": checksum}
+    )
+    assert response.status_code == 400, response.text
+
+    # Not base64 / wrong size
+    for value, msg in [
+        ("not base64!", "not valid base64"),
+        (base64.b64encode(b"short").decode(), "invalid size"),
+    ]:
+        response = upload(
+            {"x-amz-checksum-algorithm": "SHA256", "x-amz-checksum-sha256": value}
+        )
+        assert response.status_code == 400, response.text
+        assert msg in response.text
+
+    # Checksum fields must be covered by the policy like other fields
+    post = s3_client.generate_presigned_post(Bucket=bucket, Key="cksum.bin")
+    response = _post_upload(
+        url,
+        {
+            **post["fields"],
+            "x-amz-checksum-algorithm": "SHA256",
+            "x-amz-checksum-sha256": checksum,
+        },
+        "cksum.bin",
+        data,
+        "text/plain",
+    )
+    assert response.status_code == 403, response.text
+    assert "Extra input fields" in response.text
+
+    with pytest.raises(ClientError) as e:
+        s3_client.head_object(Bucket=bucket, Key="cksum.bin")
+    assert e.value.response.get("Error", {}).get("Code") == "404"
+
+
 def test_post_form_upload_signed_policy_v2(hs5: Hs5Runner):
     bucket = hs5.testbucketname()
     s3_client = boto3.client(

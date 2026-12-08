@@ -10175,6 +10175,66 @@ int S3Handler::onFieldStart(const std::string& name,
     if (metadata->contentType.hasContentType() || metadata->userMetadata.hasUserMetadata())
         objMetadata = std::move(metadata);
 
+    // Additional checksum of the file in a x-amz-checksum-<algorithm> field. Fields are sorted, so
+    // iterate over the fields with that prefix
+    constexpr std::string_view checksumPrefix = "x-amz-checksum-";
+    std::string checksumAlg;
+    std::string_view checksumVal;
+    for (auto it = postObjectData->fields.lower_bound(std::string(checksumPrefix));
+         it != postObjectData->fields.end() && it->first.starts_with(checksumPrefix); ++it)
+    {
+        if (it->first == "x-amz-checksum-algorithm")
+            continue;
+
+        if (!checksumAlg.empty())
+        {
+            postObjectFail(400, "Bad request", S3ErrorCode::InvalidRequest, "Expecting a single x-amz-checksum- field");
+            return -1;
+        }
+        checksumAlg = it->first.substr(checksumPrefix.size());
+        checksumVal = it->second;
+    }
+
+    // Optional. If specified, the matching checksum field is required
+    if (const auto itAlg = postObjectData->fields.find("x-amz-checksum-algorithm"); itAlg != postObjectData->fields.end())
+    {
+        auto alg = itAlg->second;
+        folly::toLowerAscii(alg);
+        if (alg != checksumAlg)
+        {
+            postObjectFail(400, "Bad request", S3ErrorCode::InvalidRequest, fmt::format("x-amz-checksum-algorithm specified, but no corresponding x-amz-checksum-{} field", alg));
+            return -1;
+        }
+    }
+
+    if (!checksumAlg.empty())
+    {
+        auto checksumHash = createSdkChecksum(checksumAlg, true);
+        if (!checksumHash)
+        {
+            postObjectFail(400, "Bad request", S3ErrorCode::InvalidRequest, fmt::format("Unsupported checksum field x-amz-checksum-{}", checksumAlg));
+            return -1;
+        }
+
+        try
+        {
+            checksumHash->setExpectedHash(folly::base64Decode(checksumVal));
+        }
+        catch (const folly::base64_decode_error&)
+        {
+            postObjectFail(400, "Bad request", S3ErrorCode::InvalidRequest, fmt::format("Value for x-amz-checksum-{} is not valid base64", checksumAlg));
+            return -1;
+        }
+
+        if (!checksumHash->checkSize())
+        {
+            postObjectFail(400, "Bad request", S3ErrorCode::InvalidRequest, fmt::format("Value for x-amz-checksum-{} has an invalid size", checksumAlg));
+            return -1;
+        }
+
+        sdkChecksumHash = std::move(checksumHash);
+    }
+
     postObjectData->state = PostObjectState::File;
     put_remaining -= postBytesProcessed;
     postObjectData->expectedLength = put_remaining;
