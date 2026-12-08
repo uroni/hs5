@@ -5560,3 +5560,71 @@ def test_read_while_object_deleted(tmpdir: Path, testrun_uid: str):
             assert result["body"] == data, "GET returned data of the deleted object"
     finally:
         runner.stop(cleanup=True, kill=False)
+
+
+def test_post_form_upload_unaligned_extent_end(hs5: Hs5Runner):
+    """PostObject reserves space for the whole request body and frees the
+    unused space after the file data via remove_extent_end. If the file data
+    does not end on a block boundary, the freed range must start at the next
+    block boundary and must not extend past the reserved extent."""
+    s3_client = hs5.get_s3_client()
+
+    hs5.get_api_client_admin().set_bucket_public(
+        set_bucket_public_params=SetBucketPublicParams(
+            bucketName=hs5.testbucketname(), public=["write"]
+        )
+    )
+
+    # 100 bytes of file data followed by > 4 KiB of form data, so the space
+    # removed at the extent end crosses a block boundary while file data
+    # ends unaligned within the first block
+    fdata = os.urandom(100)
+    boundary = "hs5testboundary"
+    body = (
+        (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="key"\r\n\r\n'
+            "post.bin\r\n"
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="file"; filename="post.bin"\r\n'
+            "Content-Type: application/octet-stream\r\n\r\n"
+        ).encode()
+        + fdata
+        + f"\r\n--{boundary}--\r\n".encode()
+        # Epilogue after the closing boundary (ignored by the multipart parser)
+        + b"p" * 4300
+    )
+    response = requests.post(
+        f"{hs5.get_url()}/{hs5.testbucketname()}",
+        data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+    )
+    response.raise_for_status()
+
+    other_data = os.urandom(8192)
+    s3_client.put_object(Bucket=hs5.testbucketname(), Key="other.bin", Body=other_data)
+
+    assert (
+        s3_client.get_object(Bucket=hs5.testbucketname(), Key="post.bin")["Body"].read()
+        == fdata
+    )
+    assert (
+        s3_client.get_object(Bucket=hs5.testbucketname(), Key="other.bin")[
+            "Body"
+        ].read()
+        == other_data
+    )
+
+    # Used space is in blocks: one block for post.bin, two for other.bin.
+    # Freeing from the unaligned file data end frees post.bin's block and
+    # overlaps the first block of other.bin
+    block_size = 4096
+    hs5.wait_for_used(block_size + len(other_data))
+
+    # other.bin's space must be freeable (not shadowed by an overlapping
+    # freemap extent)
+    s3_client.delete_object(Bucket=hs5.testbucketname(), Key="other.bin")
+    hs5.wait_for_used(block_size)
+
+    s3_client.delete_object(Bucket=hs5.testbucketname(), Key="post.bin")
+    hs5.wait_for_used(0)

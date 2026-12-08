@@ -4605,12 +4605,8 @@ int64_t SingleFileStorage::reset_holes(MDB_txn* txn, MDB_txn* freespace_txn, THR
 
 void SingleFileStorage::wait_startup_finished(std::unique_lock<std::mutex>& lock)
 {
-    while (!startup_finished)
-    {
-        lock.unlock();
-        std::this_thread::sleep_for(1s);
-        lock.lock();
-    }
+    cond.wait(lock, [this]
+              { return startup_finished; });
 }
 
 void SingleFileStorage::free_extents(const std::vector<Ext>& extents)
@@ -4637,15 +4633,20 @@ void SingleFileStorage::free_extents(const std::vector<Ext>& extents)
 
 void SingleFileStorage::remove_extent_end(int64_t offset, int64_t len)
 {
-    const auto start_block = offset / block_size;
-    const auto end_block = (offset + len) / block_size;
+    // The block containing offset is still (partially) used by the extent, so only free starting at
+    // the next block boundary. The extent's reserved space ends at the block boundary after offset + len.
+    const auto start_block = div_up(offset, block_size);
+    const auto end_block = div_up(offset + len, block_size);
 
-    if (start_block == end_block)
+    if (start_block >= end_block)
         return;
 
-    XLOGF(INFO, "Freeing {} blocks at extent end ({} - {})", end_block - start_block, offset, offset + len);
+    const auto free_start = start_block * block_size;
+    const auto free_len = end_block * block_size - free_start;
 
-    free_extents({ Ext(0, offset, len) });
+    XLOGF(INFO, "Freeing {} blocks at extent end ({} - {})", end_block - start_block, free_start, free_start + free_len);
+
+    free_extents({ Ext(0, free_start, free_len) });
 }
 
 int64_t SingleFileStorage::get_really_min_space(int64_t& index_file_size)
@@ -7347,6 +7348,7 @@ void SingleFileStorage::operator()()
     }
 
     startup_finished = true;
+    cond.notify_all();
 
     lock.unlock();
 
