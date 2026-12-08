@@ -66,6 +66,28 @@ bool UserMetadata::parseMetadataValues(proxygen::HTTPMessage& headers)
     return true;
 }
 
+bool UserMetadata::parseMetadataFields(const std::map<std::string, std::string>& fields)
+{
+    constexpr std::string_view metaPrefix = "x-amz-meta-";
+    size_t usedSize = 0;
+    for (const auto& [name, value] : fields)
+    {
+        if (!name.starts_with(metaPrefix) || name.size() == metaPrefix.size())
+            continue;
+
+        // Form field values are not RFC 2047 encoded like header values
+        auto metaKey = name.substr(metaPrefix.size());
+        usedSize += metaKey.size() + value.size();
+        metadata.emplace_back(std::move(metaKey), value);
+    }
+    if (usedSize > 2 * 1024)
+    {
+        XLOGF(INFO, "Total size of user metadata form fields for object is {}, exceeding limit. Returning error", usedSize);
+        return false;
+    }
+    return true;
+}
+
 void UserMetadata::addRespHeaders(proxygen::ResponseBuilder& resp)
 {
     for (const auto& [k, v] : metadata)

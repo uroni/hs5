@@ -5659,6 +5659,49 @@ def test_post_form_upload_bucket_url_trailing_slash(hs5: Hs5Runner):
     assert s3_client.get_object(Bucket=bucket, Key="slash.bin")["Body"].read() == data
 
 
+def test_post_form_upload_user_metadata(hs5: Hs5Runner):
+    """x-amz-meta-* form fields are stored as user metadata"""
+    s3_client = hs5.get_s3_client()
+    bucket = hs5.testbucketname()
+
+    post = s3_client.generate_presigned_post(
+        Bucket=bucket,
+        Key="meta.bin",
+        Fields={"x-amz-meta-foo": "bar", "X-Amz-Meta-Utf8": "Hällo wörld"},
+        Conditions=[
+            {"x-amz-meta-foo": "bar"},
+            ["starts-with", "$x-amz-meta-utf8", "H"],
+        ],
+    )
+    data = os.urandom(100)
+    response = _post_upload(post["url"], post["fields"], "meta.bin", data, "text/plain")
+    assert response.status_code == 204, response.text
+
+    obj = s3_client.get_object(Bucket=bucket, Key="meta.bin")
+    assert obj["Body"].read() == data
+    # Non-ASCII values are returned RFC 2047 encoded (like S3)
+    assert obj["Metadata"] == {
+        "foo": "bar",
+        "utf8": "=?UTF-8?B?" + base64.b64encode("Hällo wörld".encode()).decode() + "?=",
+    }
+    assert obj["ContentType"] == "text/plain"
+
+    # Exceeds the 2 KiB user metadata limit
+    big = "x" * 3000
+    post = s3_client.generate_presigned_post(
+        Bucket=bucket,
+        Key="meta-big.bin",
+        Fields={"x-amz-meta-big": big},
+        Conditions=[{"x-amz-meta-big": big}],
+    )
+    response = _post_upload(
+        post["url"], post["fields"], "meta-big.bin", data, "text/plain"
+    )
+    assert response.status_code == 400, response.text
+    with pytest.raises(ClientError) as e:
+        s3_client.head_object(Bucket=bucket, Key="meta-big.bin")
+    assert e.value.response.get("Error", {}).get("Code") == "404"
+
 @pytest.mark.parametrize("status", ["200", "201", "204"])
 def test_post_form_upload_success_action_status(hs5: Hs5Runner, status: str):
     s3_client = hs5.get_s3_client()

@@ -10147,11 +10147,18 @@ int S3Handler::onFieldStart(const std::string& name,
     else if (msg)
         contentTypeStr = msg->getHeaders().getSingleOrEmpty(proxygen::HTTP_HEADER_CONTENT_TYPE);
 
+    auto metadata = std::make_unique<ObjMetadata>();
     if (!contentTypeStr.empty())
+        metadata->contentType = contentTypeFromStr(contentTypeStr);
+
+    if (!metadata->userMetadata.parseMetadataFields(postObjectData->fields))
     {
-        objMetadata = std::make_unique<ObjMetadata>();
-        objMetadata->contentType = contentTypeFromStr(contentTypeStr);
+        postObjectFail(400, "Bad request", S3ErrorCode::InvalidArgument, "Your metadata headers exceed the maximum allowed metadata size.");
+        return -1;
     }
+
+    if (metadata->contentType.hasContentType() || metadata->userMetadata.hasUserMetadata())
+        objMetadata = std::move(metadata);
 
     postObjectData->state = PostObjectState::File;
     put_remaining -= postBytesProcessed;
