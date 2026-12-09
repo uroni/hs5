@@ -5386,6 +5386,43 @@ def _post_upload(
     )
 
 
+def test_post_form_upload_cr_at_read_end(hs5: Hs5Runner):
+    """A read ending with '\r' in the file data (a possible boundary start the
+    form parser holds back) results in chained data for the next read"""
+    s3_client = hs5.get_s3_client()
+    bucket = hs5.testbucketname()
+    data = bytearray(os.urandom(64 * 1024))
+    data[1000] = ord("\r")
+    data = bytes(data)
+
+    form = dict(_checksum_post(hs5, "cr.bin", {}))
+    form["key"] = "cr.bin"
+    req = requests.Request(
+        "POST",
+        f"{hs5.get_url()}/{bucket}",
+        data=form,
+        files={"file": ("cr.bin", data, "text/plain")},
+    ).prepare()
+    body = req.body
+    assert isinstance(body, bytes)
+    split = body.index(data) + 1001
+    head = f"POST /{bucket} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+    head += "".join(f"{k}: {v}\r\n" for k, v in req.headers.items()) + "\r\n"
+
+    with socket.create_connection(
+        ("127.0.0.1", int(hs5.get_url().rsplit(":", 1)[1]))
+    ) as sock:
+        sock.sendall(head.encode() + body[:split])
+        time.sleep(0.2)
+        sock.sendall(body[split:])
+        response = b""
+        while chunk := sock.recv(4096):
+            response += chunk
+    assert response.startswith(b"HTTP/1.1 204"), response
+
+    assert s3_client.get_object(Bucket=bucket, Key="cr.bin")["Body"].read() == data
+
+
 def test_post_form_upload_signed_policy(hs5: Hs5Runner):
     """Presigned POST to a private bucket with a starts-with key condition. One
     policy is used for several uploads, each with its own key"""

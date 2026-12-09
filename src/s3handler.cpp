@@ -8520,62 +8520,66 @@ void S3Handler::onBodyCPU(folly::EventBase* evb, std::shared_ptr<S3Handler> self
         assert(ext.len > 0);
     }
 
-    const uint8_t* data = body->data();
-    size_t data_size = body->length();
-
-    if (computeMd5())
-        EVP_DigestUpdate(evpMdCtx.ctx, data, data_size);
-
-    if (payloadHash)
-        payloadHash->update(data, data_size);
-
-    if (sdkChecksumHash)
-        sdkChecksumHash->update(data, data_size);
-
-    while (data_size > 0)
+    const auto body_len = body->computeChainDataLength();
+    for (const auto range : *body)
     {
-        auto it = std::upper_bound(extents.begin(), extents.end(), SingleFileStorage::Ext(offset, 0, 0));
-        if (!extents.empty())
-            --it;
-        assert(it != extents.end());
-        if (it == extents.end())
-            break;
+        const uint8_t* data = range.data();
+        size_t data_size = range.size();
 
-        if (!(it->obj_offset <= offset && it->obj_offset + it->len > offset))
+        if (computeMd5())
+            EVP_DigestUpdate(evpMdCtx.ctx, data, data_size);
+
+        if (payloadHash)
+            payloadHash->update(data, data_size);
+
+        if (sdkChecksumHash)
+            sdkChecksumHash->update(data, data_size);
+
+        while (data_size > 0)
         {
-            XLOGF(DBG0, "Selected ext obj_offset={} len={} data_file_offset={} offset={} exts={}", it->obj_offset, it->len, it->data_file_offset, offset, extents.size());
-            std::sort(extents.begin(), extents.end());
-            auto it2 = std::upper_bound(extents.begin(), extents.end(), SingleFileStorage::Ext(offset, 0, 0));
-            XLOGF(DBG0, "Selected ext obj_offset={} len={} data_file_offset={} offset={} exts={}", it2->obj_offset, it2->len, it2->data_file_offset, offset, extents.size());
-            break;
+            auto it = std::upper_bound(extents.begin(), extents.end(), SingleFileStorage::Ext(offset, 0, 0));
+            if (!extents.empty())
+                --it;
+            assert(it != extents.end());
+            if (it == extents.end())
+                break;
+
+            if (!(it->obj_offset <= offset && it->obj_offset + it->len > offset))
+            {
+                XLOGF(DBG0, "Selected ext obj_offset={} len={} data_file_offset={} offset={} exts={}", it->obj_offset, it->len, it->data_file_offset, offset, extents.size());
+                std::sort(extents.begin(), extents.end());
+                auto it2 = std::upper_bound(extents.begin(), extents.end(), SingleFileStorage::Ext(offset, 0, 0));
+                XLOGF(DBG0, "Selected ext obj_offset={} len={} data_file_offset={} offset={} exts={}", it2->obj_offset, it2->len, it2->data_file_offset, offset, extents.size());
+                break;
+            }
+            assert(it->obj_offset <= offset && it->obj_offset + it->len > offset);
+
+            int64_t ext_offset = offset - it->obj_offset;
+            auto curr_ext = SingleFileStorage::Ext(it->obj_offset + ext_offset, it->data_file_offset + ext_offset, it->len - ext_offset);
+            int64_t wlen = std::min(static_cast<int64_t>(data_size), curr_ext.len);
+            const bool complete_obj = extents.size() == 1 && extents[0].len == wlen;
+
+            auto rc = sfs().write_ext(curr_ext, reinterpret_cast<const char*>(data), wlen, complete_obj);
+            if (rc != 0)
+            {
+                sfs().free_extents(extents);
+                extents.clear();
+
+                XLOGF(WARN, "Error obj {} code {}. Writing ext {} len {} failed", keyInfo.key, rc, curr_ext.obj_offset, curr_ext.len);
+
+                sendResponse(evb, self, 500, "Internal error", "Write ext error");
+                return;
+            }
+
+            data += wlen;
+            data_size -= wlen;
+            offset += wlen;
         }
-        assert(it->obj_offset <= offset && it->obj_offset + it->len > offset);
 
-        int64_t ext_offset = offset - it->obj_offset;
-        auto curr_ext = SingleFileStorage::Ext(it->obj_offset + ext_offset, it->data_file_offset + ext_offset, it->len - ext_offset);
-        int64_t wlen = std::min(static_cast<int64_t>(data_size), curr_ext.len);
-        const bool complete_obj = extents.size() == 1 && extents[0].len == wlen;
-
-        auto rc = sfs().write_ext(curr_ext, reinterpret_cast<const char*>(data), wlen, complete_obj);
-        if (rc != 0)
-        {
-            sfs().free_extents(extents);
-            extents.clear();
-
-            XLOGF(WARN, "Error obj {} code {}. Writing ext {} len {} failed", keyInfo.key, rc, curr_ext.obj_offset, curr_ext.len);
-
-            sendResponse(evb, self, 500, "Internal error", "Write ext error");
-            return;
-        }
-
-        data += wlen;
-        data_size -= wlen;
-        offset += wlen;
+        assert(data_size == 0);
     }
 
-    assert(data_size == 0);
-
-    put_remaining.fetch_sub(body->length(), std::memory_order_release);
+    put_remaining.fetch_sub(body_len, std::memory_order_release);
 }
 
 const char* S3Handler::applyTrailerHash(const std::string& expectedHash)
