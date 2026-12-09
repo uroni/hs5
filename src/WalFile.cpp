@@ -366,6 +366,7 @@ bool WalFile::needsWrite(const SingleFileStorage::SFragInfo& info)
     {
         case SingleFileStorage::FragAction::Add:
         case SingleFileStorage::FragAction::Del:
+        case SingleFileStorage::FragAction::DelNoCallback:
         case SingleFileStorage::FragAction::DelOld:
         case SingleFileStorage::FragAction::DelWithQueued:
         case SingleFileStorage::FragAction::QueueDel:

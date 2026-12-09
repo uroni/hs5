@@ -798,7 +798,14 @@ private:
     std::set<int64_t> disallow_defrag_disk_id;
     std::deque<SFragInfo> commit_queue;
     std::deque<SFragInfo> commit_background_queue;
-    std::deque<SFragInfo> callback_queue;
+    struct CallbackItem
+    {
+        SFragInfo frag_info;
+        // The frag info is in the WAL already, serialized with the frag info it was linked to. It is not written to
+        // the WAL again (it would be applied twice on replay)
+        bool in_wal = false;
+    };
+    std::deque<CallbackItem> callback_queue;
     std::thread commit_thread_h;
     // Hashed common prefixes (see common_prefix_hash_func) of items modified since the last LMDB commit, with
     // the number of queued modifications. Entries are removed once committed to the LMDB. Only used if

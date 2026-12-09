@@ -495,6 +495,29 @@ def put_if_match_test(
     hs5.wait_for_used(0)
 
 
+def test_complete_multipart_restart(hs5: Hs5Runner):
+    # Completing removes the upload, also after a restart (WAL replay)
+    s3_client = hs5.get_s3_client()
+    bucket = hs5.testbucketname()
+    upload_id = s3_client.create_multipart_upload(Bucket=bucket, Key="mp")["UploadId"]
+    etag = s3_client.upload_part(
+        Bucket=bucket, Key="mp", PartNumber=1, UploadId=upload_id, Body=b"data"
+    )["ETag"]
+    s3_client.complete_multipart_upload(
+        Bucket=bucket,
+        Key="mp",
+        UploadId=upload_id,
+        MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": etag}]},
+    )
+    hs5.commit_storage(s3_client)
+
+    hs5.restart()
+    s3_client = hs5.get_s3_client()
+
+    assert s3_client.get_object(Bucket=bucket, Key="mp")["Body"].read() == b"data"
+    assert "Uploads" not in s3_client.list_multipart_uploads(Bucket=bucket)
+
+
 def test_put_if_match_multipart_no_precheck(tmp_path: Path, hs5_no_precheck: Hs5Runner):
     put_if_match_multipart(
         tmp_path,

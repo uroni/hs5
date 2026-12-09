@@ -118,8 +118,6 @@ class WalFile
     }
     std::string walUuid;
 
-    bool needsWrite(const SingleFileStorage::SFragInfo& info);
-
     struct DataItem
     {
         int64_t dataOff;
@@ -189,6 +187,9 @@ class WalFile
     }
 
 public:
+    // Whether write() writes the frag info to the WAL (other frag infos are not replayed)
+    static bool needsWrite(const SingleFileStorage::SFragInfo& info);
+
     WalFile(const std::string& path, const std::string_view walUuid, MultiFile& dataFile, const bool trackDirtyBlocks, const bool noSync);
 
     bool write(const int64_t transid, const SingleFileStorage::SFragInfo& info);

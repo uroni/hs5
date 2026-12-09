@@ -3445,9 +3445,8 @@ int64_t SingleFileStorage::remove_fn(const std::string& fn, MDB_txn* txn, MDB_tx
                             incr_commit_item(action.fn);
                         }
                     }
-                    callback_queue.insert(callback_queue.end(),
-                                          std::make_move_iterator(other_actions.begin()),
-                                          std::make_move_iterator(other_actions.end()));
+                    for (auto& action : other_actions)
+                        callback_queue.push_back(CallbackItem{ .frag_info = std::move(action) });
                 }
             }
 
@@ -7456,6 +7455,8 @@ void SingleFileStorage::operator()()
 
         bool from_startup_wal = false;
         bool pending_commit = false;
+        // Frag info is in the WAL already (serialized as linked frag info)
+        bool linked_in_wal = false;
         SFragInfo frag_info;
         /*if (mod_items > 100000)
         {
@@ -7466,7 +7467,8 @@ void SingleFileStorage::operator()()
         {*/
         if (!callback_queue.empty())
         {
-            frag_info = std::move(callback_queue.front());
+            frag_info = std::move(callback_queue.front().frag_info);
+            linked_in_wal = callback_queue.front().in_wal;
             callback_queue.pop_front();
         }
         else if (!pending_commits.empty() && std::chrono::steady_clock::now() - last_commit_time > std::chrono::milliseconds(FLAGS_commit_max_defer_ms))
@@ -7597,12 +7599,15 @@ void SingleFileStorage::operator()()
             mod_items += 2;
         }
 
-        if (wal_file && !from_startup_wal && wal_write_meta &&
+        if (wal_file && !from_startup_wal && !linked_in_wal && wal_write_meta &&
             !wal_file->write(prev_transid, frag_info))
         {
             XLOG(ERR) << "Failed to write to wal file. " << folly::errnoStr(errno);
             ++commit_errors;
         }
+
+        // Linked frag infos are serialized with the frag info in the WAL (and not written to it themselves)
+        assert(!frag_info.linked || WalFile::needsWrite(frag_info));
 
         if (frag_info.action == FragAction::Commit)
         {
@@ -7652,7 +7657,7 @@ void SingleFileStorage::operator()()
                         if (is_linked_add_with_data(*linked))
                         {
                             linked->action = FragAction::FreeExtents;
-                            callback_queue.push_back(std::move(*linked));
+                            callback_queue.push_back(CallbackItem{ .frag_info = std::move(*linked), .in_wal = true });
                         }
                         linked = std::move(next);
                     }
@@ -7665,7 +7670,8 @@ void SingleFileStorage::operator()()
 
             if (frag_info.linked != nullptr)
             {
-                callback_queue.push_back(std::move(*frag_info.linked.release()));
+                auto linked = std::move(frag_info.linked);
+                callback_queue.push_back(CallbackItem{ .frag_info = std::move(*linked), .in_wal = true });
             }
         }
 
@@ -8895,7 +8901,7 @@ void SingleFileStorage::operator()()
         {
             if (!callback_queue.empty())
             {
-                frag_info = std::move(callback_queue.front());
+                frag_info = std::move(callback_queue.front().frag_info);
                 callback_queue.pop_front();
             }
             else if (!commit_background_queue.empty())
@@ -8918,7 +8924,8 @@ void SingleFileStorage::operator()()
 
             if (frag_info.linked)
             {
-                callback_queue.push_back(std::move(*frag_info.linked.release()));
+                auto linked = std::move(frag_info.linked);
+                callback_queue.push_back(CallbackItem{ .frag_info = std::move(*linked) });
             }
         }
     }
