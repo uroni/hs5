@@ -31,6 +31,8 @@ Release notes for all HS5 releases. Binaries are available on the [GitHub releas
  * [Fix remove_extent_end freeing unaligned ranges](https://github.com/uroni/hs5/commit/d8aff72a4fe74ed5e9b3c517daae1f0a63f79ec4)
  * [Wait for commit item refs to drain in stop checks](https://github.com/uroni/hs5/commit/ec2db0d698fcbc94e57fc91519059fa4c4498852)
  * [Free reserved space when a POST upload fails mid-file](https://github.com/uroni/hs5/commit/406fdb741dee3f9b6ec022a238e388998dc1fb62)
+ * [Fix POST (form) uploads storing incomplete data if a network read ended with '\r' in the file data](https://github.com/uroni/hs5/commit/845c16cc3b469165a3b36203cf2c957b4a4dbdf3)
+ * [Fix completed multipart uploads still being listed after a restart with WAL](https://github.com/uroni/hs5/commit/2c93f3ecacf5ad604d587381bd853860930479b6)
 
 **Full Changelog**: https://github.com/uroni/hs5/compare/1.5.0...1.6.0
 {% endraw %}
