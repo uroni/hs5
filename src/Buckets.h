@@ -3,6 +3,7 @@
 #include "apigen/ListResp.hpp"
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace buckets
@@ -104,7 +105,10 @@ namespace buckets
     // Enables object lock. Requires versioning to be enabled.
     EnableObjectLockResult enableObjectLock(int64_t bucketId);
 
-    bool validateCorsRule(BucketCorsRule& rule);
+    bool validateAndNormalizeCorsRule(BucketCorsRule& rule);
+
+    // Match of a CORS rule AllowedOrigin/AllowedHeader with at most one '*' wildcard (e.g. "https://*.example.com")
+    bool corsWildcardMatch(const std::string_view pattern, const std::string_view val);
 
     bool replaceCorsRules(int64_t bucketId, const std::vector<BucketCorsRule>& rules);
 

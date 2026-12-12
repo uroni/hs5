@@ -43,7 +43,11 @@ from urllib.parse import urlsplit
 from hs5_commit import Hs5Commit, Hs5RestartError
 from awsgosdktest import UploadAwsSdkGo, goawssdk_test_fixture
 from miniosdktest import UploadMinioGo, miniosdk_test_fixture
-from mypy_boto3_s3.type_defs import CORSConfigurationTypeDef, PartTypeDef
+from mypy_boto3_s3.type_defs import (
+    CORSConfigurationTypeDef,
+    CORSRuleTypeDef,
+    PartTypeDef,
+)
 
 
 def create_random_file(fn: Path, size: int) -> int:
@@ -6079,6 +6083,7 @@ def test_put_bucket_cors(hs5: Hs5Runner):
     )
     assert resp.status_code == 200
     assert resp.headers.get("Access-Control-Allow-Origin") == "*"
+    assert "Vary" not in resp.headers
     assert resp.headers.get("Access-Control-Allow-Methods") == "GET, POST"
     assert resp.headers.get("Access-Control-Allow-Headers") == "*"
     assert resp.headers.get("Access-Control-Expose-Headers") == "ETag"
@@ -6091,6 +6096,96 @@ def test_put_bucket_cors(hs5: Hs5Runner):
 
     obj = s3_client.get_object(Bucket=hs5.testbucketname(), Key="test.txt")
     assert obj["ResponseMetadata"]["HTTPHeaders"]["access-control-allow-origin"] == "*"
+
+
+@pytest.mark.parametrize("method", ["OPTIONS", "PATCH", "*", "get"])
+def test_put_bucket_cors_invalid_method(hs5: Hs5Runner, method: str):
+    s3_client = hs5.get_s3_client()
+
+    with pytest.raises(ClientError) as exc:
+        s3_client.put_bucket_cors(
+            Bucket=hs5.testbucketname(),
+            CORSConfiguration={
+                "CORSRules": [
+                    {"AllowedOrigins": ["*"], "AllowedMethods": ["GET", method]}
+                ]
+            },
+        )
+    assert exc.value.response.get("ResponseMetadata", {}).get("HTTPStatusCode") == 400
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        {"AllowedOrigins": ["https://*.*.example.com"], "AllowedMethods": ["GET"]},
+        {
+            "AllowedOrigins": ["*"],
+            "AllowedMethods": ["GET"],
+            "AllowedHeaders": ["x-*-*"],
+        },
+    ],
+)
+def test_put_bucket_cors_too_many_wildcards(hs5: Hs5Runner, rule: CORSRuleTypeDef):
+    s3_client = hs5.get_s3_client()
+
+    with pytest.raises(ClientError) as exc:
+        s3_client.put_bucket_cors(
+            Bucket=hs5.testbucketname(), CORSConfiguration={"CORSRules": [rule]}
+        )
+    assert exc.value.response.get("ResponseMetadata", {}).get("HTTPStatusCode") == 400
+
+
+def test_cors_wildcard_origin(hs5: Hs5Runner):
+    s3_client = hs5.get_s3_client()
+    bucket = hs5.testbucketname()
+
+    s3_client.put_bucket_cors(
+        Bucket=bucket,
+        CORSConfiguration={
+            "CORSRules": [
+                {
+                    "AllowedOrigins": ["https://*.example.com"],
+                    "AllowedMethods": ["PUT"],
+                    "AllowedHeaders": ["*"],
+                }
+            ]
+        },
+    )
+
+    def preflight(origin: str) -> requests.Response:
+        return requests.options(
+            f"{hs5.get_url()}/{bucket}/obj.txt",
+            headers={"Origin": origin, "Access-Control-Request-Method": "PUT"},
+        )
+
+    # The matched origin is returned, not the pattern
+    resp = preflight("https://app.example.com")
+    assert resp.status_code == 200, resp.text
+    assert resp.headers.get("Access-Control-Allow-Origin") == "https://app.example.com"
+    assert resp.headers.get("Vary") == "Origin"
+
+    for origin in [
+        "http://app.example.com",
+        "https://example.com.evil.org",
+        "https://app.example.org",
+    ]:
+        assert preflight(origin).status_code == 403, origin
+
+    url = s3_client.generate_presigned_url(
+        "put_object", Params={"Bucket": bucket, "Key": "obj.txt"}
+    )
+    resp = requests.put(
+        url, data=b"data", headers={"Origin": "https://upload.example.com"}
+    )
+    assert resp.status_code == 200, resp.text
+    assert (
+        resp.headers.get("Access-Control-Allow-Origin") == "https://upload.example.com"
+    )
+    assert resp.headers.get("Vary") == "Origin"
+
+    resp = requests.put(url, data=b"data", headers={"Origin": "https://example.org"})
+    assert resp.status_code == 200, resp.text
+    assert "Access-Control-Allow-Origin" not in resp.headers
 
 
 def test_cors_headers_on_object_writes(hs5: Hs5Runner):

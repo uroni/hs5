@@ -410,7 +410,7 @@ namespace buckets
         return SetVersioningResult::Ok;
     }
 
-    bool validateCorsRule(BucketCorsRule& rule)
+    bool validateAndNormalizeCorsRule(BucketCorsRule& rule)
     {
         try
         {
@@ -423,14 +423,40 @@ namespace buckets
                 rule.maxAgeSeconds = std::to_string(maxAge);
             }
 
+            // Like S3, AllowedOrigin and AllowedHeader may contain at most one '*' wildcard
+            const auto maxOneWildcard = [](const std::string& val)
+            { return std::count(val.begin(), val.end(), '*') <= 1; };
+
+            if (!std::all_of(rule.allowedOrigins.begin(), rule.allowedOrigins.end(), maxOneWildcard) ||
+                !std::all_of(rule.allowedHeaders.begin(), rule.allowedHeaders.end(), maxOneWildcard))
+                return false;
+
             for (auto& allowedHeader : rule.allowedHeaders)
                 allowedHeader = asciiToLower(allowedHeader);
+
+            for (const auto& allowedMethod : rule.allowedMethods)
+            {
+                if (allowedMethod != "GET" && allowedMethod != "PUT" && allowedMethod != "POST" &&
+                    allowedMethod != "DELETE" && allowedMethod != "HEAD")
+                    return false;
+            }
         }
         catch (const std::exception& ex)
         {
             return false;
         }
         return true;
+    }
+
+    bool corsWildcardMatch(const std::string_view pattern, const std::string_view val)
+    {
+        const auto wildcardPos = pattern.find('*');
+        if (wildcardPos == std::string_view::npos)
+            return pattern == val;
+
+        const auto prefix = pattern.substr(0, wildcardPos);
+        const auto suffix = pattern.substr(wildcardPos + 1);
+        return val.size() >= prefix.size() + suffix.size() && val.starts_with(prefix) && val.ends_with(suffix);
     }
 
     bool replaceCorsRules(int64_t bucketId, const std::vector<BucketCorsRule>& rules)

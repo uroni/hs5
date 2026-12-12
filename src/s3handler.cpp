@@ -5789,9 +5789,9 @@ void S3Handler::finalizePutBucketCors()
     runInCpuThread(self,
                    [evb](const std::shared_ptr<S3Handler>& self) RELEASE(self->requestOwner)
                    {
-                       for (auto rule : self->putBucketCorsData->rules)
+                       for (auto& rule : self->putBucketCorsData->rules)
                        {
-                           if (!buckets::validateCorsRule(rule))
+                           if (!buckets::validateAndNormalizeCorsRule(rule))
                            {
                                XLOGF(WARN, "Invalid CORS rule specified for bucket {}", self->keyInfo.key);
                                self->sendError(evb, self, 400, "Bad Request", S3ErrorCode::InvalidArgument, "Invalid CORS rule specified");
@@ -6817,7 +6817,8 @@ void S3Handler::optionsObject(proxygen::HTTPMessage& headers)
         if (it != allowed.end())
             return *it;
 
-        it = std::find(allowed.begin(), allowed.end(), val);
+        it = std::find_if(allowed.begin(), allowed.end(), [val](const std::string& pattern)
+                          { return buckets::corsWildcardMatch(pattern, val); });
         if (it != allowed.end())
             return *it;
 
@@ -6855,7 +6856,17 @@ void S3Handler::optionsObject(proxygen::HTTPMessage& headers)
         if (!rule.allowedMethods.empty())
             resp.header(HTTPHeaderCode::HTTP_HEADER_ACCESS_CONTROL_ALLOW_METHODS, folly::join(", ", rule.allowedMethods));
         if (originMatch)
-            resp.header(HTTPHeaderCode::HTTP_HEADER_ACCESS_CONTROL_ALLOW_ORIGIN, *originMatch);
+        {
+            if (*originMatch == "*")
+            {
+                resp.header(HTTPHeaderCode::HTTP_HEADER_ACCESS_CONTROL_ALLOW_ORIGIN, "*");
+            }
+            else
+            {
+                resp.header(HTTPHeaderCode::HTTP_HEADER_ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+                resp.header(HTTPHeaderCode::HTTP_HEADER_VARY, "Origin");
+            }
+        }
         if (!rule.allowedHeaders.empty())
             resp.header(HTTPHeaderCode::HTTP_HEADER_ACCESS_CONTROL_ALLOW_HEADERS, folly::join(", ", rule.allowedHeaders));
         if (!rule.exposeHeaders.empty())
@@ -10713,7 +10724,8 @@ void S3Handler::setCorsAllowOrigin(proxygen::HTTPMessage& headers, const buckets
         if (it != allowed.end())
             return *it;
 
-        it = std::find(allowed.begin(), allowed.end(), val);
+        it = std::find_if(allowed.begin(), allowed.end(), [val](const std::string& pattern)
+                          { return buckets::corsWildcardMatch(pattern, val); });
         if (it != allowed.end())
             return *it;
 
@@ -10729,7 +10741,7 @@ void S3Handler::setCorsAllowOrigin(proxygen::HTTPMessage& headers, const buckets
         if (!ruleMatch(corsRule.allowedMethods, headers.getMethodString()))
             continue;
 
-        corsAllowOrigin = *allowedOrigin;
+        corsAllowOrigin = *allowedOrigin == "*" ? std::string("*") : origin;
         corsExposeHeaders = folly::join(", ", corsRule.exposeHeaders);
         return;
     }
