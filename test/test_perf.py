@@ -171,9 +171,9 @@ def test_perf_warp_mixed(
     if warp_prev_result_fn:
         warp_cmp(
             bench,
-            warp_prev_result_fn,
             out_path_final,
-            Path(f"{bench}_{warp_prev_target}_vs_{target}.txt"),
+            warp_prev_result_fn,
+            Path(f"{bench}_{target}_vs_{warp_prev_target}.txt"),
         )
 
     warp_prev_result_fn = out_path_final
