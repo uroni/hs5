@@ -153,6 +153,8 @@ def test_versioned_concurrent_put_delete_same_key(hs5: Hs5Runner, restart: bool)
         assert not errors, errors
 
         if restart:
+            # restart() kills the server
+            hs5.commit_storage(s3_client)
             hs5.restart()
             s3_client = hs5.get_s3_client()
 

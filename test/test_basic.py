@@ -2030,6 +2030,8 @@ def test_put_large(hs5_large: Hs5Runner, tmp_path: Path):
 
     s3_client.delete_object(Bucket=hs5_large.testbucketname(), Key="upload.dat")
 
+    hs5_large.commit_storage(s3_client)
+
     starttime = time.monotonic()
     while time.monotonic() - starttime < 5:
         if hs5_large.get_stats().size_full < testfilesize / 10:
@@ -2484,6 +2486,8 @@ def test_put_get_del_stress(tmp_path: Path, hs5: Hs5Runner):
     t0.join()
 
     assert failures == 0
+
+    hs5.commit_storage(s3_client)
 
     # Wait for trimming
 
