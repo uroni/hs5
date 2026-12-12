@@ -154,24 +154,33 @@ bool ObjMetadata::deserialize(CRData& rdata, const int64_t flags)
     return true;
 }
 
-void ObjMetadata::addRespHeaders(proxygen::ResponseBuilder& resp)
+void ObjMetadata::addRespHeaders(proxygen::ResponseBuilder& resp, const ResponseOverrides* overrides)
 {
-    if (contentType.hasContentType())
+    const auto headerVal = [overrides](const std::optional<std::string>& val, std::optional<std::string> ResponseOverrides::*overrideMember) -> const std::optional<std::string>&
+    {
+        if (overrides && (overrides->*overrideMember).has_value())
+            return overrides->*overrideMember;
+        return val;
+    };
+
+    if (overrides && overrides->contentType.has_value())
+        resp.header(proxygen::HTTP_HEADER_CONTENT_TYPE, *overrides->contentType);
+    else if (contentType.hasContentType())
         resp.header(proxygen::HTTP_HEADER_CONTENT_TYPE, contentTypeToStr(contentType));
     else
         resp.header(proxygen::HTTP_HEADER_CONTENT_TYPE, "binary/octet-stream");
 
     userMetadata.addRespHeaders(resp);
-    if (disposition.has_value())
-        resp.header(proxygen::HTTP_HEADER_CONTENT_DISPOSITION, *disposition);
-    if (cacheControl.has_value())
-        resp.header(proxygen::HTTP_HEADER_CACHE_CONTROL, *cacheControl);
-    if (encoding.has_value())
-        resp.header(proxygen::HTTP_HEADER_CONTENT_ENCODING, *encoding);
-    if (language.has_value())
-        resp.header(proxygen::HTTP_HEADER_CONTENT_LANGUAGE, *language);
-    if (expires.has_value())
-        resp.header(proxygen::HTTP_HEADER_EXPIRES, *expires);
+    if (const auto& val = headerVal(disposition, &ResponseOverrides::contentDisposition); val.has_value())
+        resp.header(proxygen::HTTP_HEADER_CONTENT_DISPOSITION, *val);
+    if (const auto& val = headerVal(cacheControl, &ResponseOverrides::cacheControl); val.has_value())
+        resp.header(proxygen::HTTP_HEADER_CACHE_CONTROL, *val);
+    if (const auto& val = headerVal(encoding, &ResponseOverrides::contentEncoding); val.has_value())
+        resp.header(proxygen::HTTP_HEADER_CONTENT_ENCODING, *val);
+    if (const auto& val = headerVal(language, &ResponseOverrides::contentLanguage); val.has_value())
+        resp.header(proxygen::HTTP_HEADER_CONTENT_LANGUAGE, *val);
+    if (const auto& val = headerVal(expires, &ResponseOverrides::expires); val.has_value())
+        resp.header(proxygen::HTTP_HEADER_EXPIRES, *val);
     if (legalHold)
         resp.header("x-amz-object-lock-legal-hold", "ON");
     if (lockInfo.has_value() && lockInfo->hasObjectLock())
@@ -193,12 +202,22 @@ void ObjMetadata::addRespHeaders(proxygen::ResponseBuilder& resp)
     }
 }
 
-void ObjMetadata::addRespHeaders(ObjMetadata* objMetadata, proxygen::ResponseBuilder& resp)
+void ObjMetadata::addRespHeaders(ObjMetadata* objMetadata, proxygen::ResponseBuilder& resp, const ResponseOverrides* overrides)
 {
     if (objMetadata)
-        objMetadata->addRespHeaders(resp);
-    else
+    {
+        objMetadata->addRespHeaders(resp, overrides);
+        return;
+    }
+
+    if (overrides == nullptr)
+    {
         resp.header(proxygen::HTTP_HEADER_CONTENT_TYPE, "binary/octet-stream");
+        return;
+    }
+
+    ObjMetadata emptyMetadata;
+    emptyMetadata.addRespHeaders(resp, overrides);
 }
 
 std::unique_ptr<ObjMetadata> ObjMetadata::fromHeaders(proxygen::HTTPMessage& headers, bool& invalid)

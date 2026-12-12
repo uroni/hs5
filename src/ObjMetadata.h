@@ -14,6 +14,17 @@ const uint32_t lockinfo_flag_event_hold = 1 << 2;
 // Expiry of a Redis key (see RedisServer). Not an object lock
 const uint32_t lockinfo_flag_redis_expiry = 1 << 3;
 
+// Response header overrides of GetObject/HeadObject (response-content-type etc. query parameters)
+struct ResponseOverrides
+{
+    std::optional<std::string> contentType;
+    std::optional<std::string> contentLanguage;
+    std::optional<std::string> expires;
+    std::optional<std::string> cacheControl;
+    std::optional<std::string> contentDisposition;
+    std::optional<std::string> contentEncoding;
+};
+
 class ObjMetadata
 {
 public:
@@ -85,7 +96,7 @@ public:
     void serialize(CWData& wdata) const;
     bool deserialize(CRData& rdata, const int64_t flags);
 
-    void addRespHeaders(proxygen::ResponseBuilder& resp);
+    void addRespHeaders(proxygen::ResponseBuilder& resp, const ResponseOverrides* overrides = nullptr);
 
-    static void addRespHeaders(ObjMetadata* objMetadata, proxygen::ResponseBuilder& resp);
+    static void addRespHeaders(ObjMetadata* objMetadata, proxygen::ResponseBuilder& resp, const ResponseOverrides* overrides = nullptr);
 };

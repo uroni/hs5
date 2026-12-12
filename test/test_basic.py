@@ -6657,6 +6657,133 @@ def test_cors_preflight_rejected(hs5: Hs5Runner):
     assert resp.status_code == 403
 
 
+def test_get_object_response_overrides(hs5: Hs5Runner):
+    s3_client = hs5.get_s3_client()
+    bucket = hs5.testbucketname()
+
+    s3_client.put_object(
+        Bucket=bucket,
+        Key="file.bin",
+        Body=b"content",
+        ContentType="application/octet-stream",
+        ContentDisposition="inline",
+        CacheControl="no-cache",
+    )
+
+    expires = datetime.datetime(2030, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc)
+    overrides = {
+        "ResponseContentType": "text/plain; charset=utf-8",
+        "ResponseContentDisposition": 'attachment; filename="report final.txt"',
+        "ResponseCacheControl": "max-age=60",
+        "ResponseContentLanguage": "de-DE",
+        "ResponseContentEncoding": "identity",
+        "ResponseExpires": expires,
+    }
+
+    def check_headers(headers):
+        assert headers["content-type"] == "text/plain; charset=utf-8"
+        assert (
+            headers["content-disposition"] == 'attachment; filename="report final.txt"'
+        )
+        assert headers["cache-control"] == "max-age=60"
+        assert headers["content-language"] == "de-DE"
+        assert headers["content-encoding"] == "identity"
+        assert headers["expires"] == "Wed, 02 Jan 2030 03:04:05 GMT"
+
+    obj = s3_client.get_object(Bucket=bucket, Key="file.bin", **overrides)
+    assert obj["Body"].read() == b"content"
+    check_headers(obj["ResponseMetadata"]["HTTPHeaders"])
+
+    url = s3_client.generate_presigned_url(
+        "get_object", Params={"Bucket": bucket, "Key": "file.bin", **overrides}
+    )
+    resp = requests.get(url)
+    assert resp.status_code == 200, resp.text
+    assert resp.content == b"content"
+    check_headers({k.lower(): v for k, v in resp.headers.items()})
+
+    # Without overrides the stored metadata is returned
+    obj = s3_client.get_object(Bucket=bucket, Key="file.bin")
+    headers = obj["ResponseMetadata"]["HTTPHeaders"]
+    assert headers["content-type"] == "application/octet-stream"
+    assert headers["content-disposition"] == "inline"
+    assert headers["cache-control"] == "no-cache"
+    assert "content-language" not in headers
+
+    # HEAD applies the overrides as well
+    url = s3_client.generate_presigned_url(
+        "head_object",
+        Params={
+            "Bucket": bucket,
+            "Key": "file.bin",
+            "ResponseContentType": "text/plain",
+            "ResponseContentDisposition": "attachment",
+        },
+    )
+    resp = requests.head(url)
+    assert resp.status_code == 200
+    assert resp.headers["Content-Type"] == "text/plain"
+    assert resp.headers["Content-Disposition"] == "attachment"
+    assert resp.headers["Content-Length"] == "7"
+
+    # Control characters are rejected
+    url = s3_client.generate_presigned_url(
+        "get_object",
+        Params={
+            "Bucket": bucket,
+            "Key": "file.bin",
+            "ResponseContentDisposition": "inline\r\nX-Injected: 1",
+        },
+    )
+    resp = requests.get(url)
+    assert resp.status_code == 400, resp.text
+    assert "X-Injected" not in resp.headers
+
+
+def test_get_object_response_overrides_public(hs5: Hs5Runner):
+    s3_client = hs5.get_s3_client()
+    bucket = hs5.testbucketname()
+    s3_client.put_object(
+        Bucket=bucket, Key="pub.txt", Body=b"public", ContentType="text/plain"
+    )
+
+    hs5.get_api_client_admin().set_bucket_public(
+        set_bucket_public_params=SetBucketPublicParams(
+            bucketName=bucket, public=["read"]
+        )
+    )
+
+    obj_url = f"{hs5.get_url()}/{bucket}/pub.txt"
+    resp = requests.get(obj_url)
+    assert resp.status_code == 200, resp.text
+    assert resp.content == b"public"
+
+    # Like S3: Not allowed for anonymous requests
+    resp = requests.get(obj_url, params={"response-content-type": "text/html"})
+    assert resp.status_code == 400, resp.text
+    assert "InvalidRequest" in resp.text
+
+    # Signed requests to public buckets have their signature checked, so overrides are allowed
+    url = s3_client.generate_presigned_url(
+        "get_object",
+        Params={"Bucket": bucket, "Key": "pub.txt", "ResponseContentType": "text/html"},
+    )
+    resp = requests.get(url)
+    assert resp.status_code == 200, resp.text
+    assert resp.headers["Content-Type"] == "text/html"
+
+    # Like S3, an invalid signature is rejected even if the bucket is public
+    bad_url = re.sub(r"X-Amz-Signature=[0-9a-f]+", "X-Amz-Signature=" + "0" * 64, url)
+    assert bad_url != url
+    resp = requests.get(bad_url)
+    assert resp.status_code == 403, resp.text
+
+    resp = requests.get(
+        obj_url, headers={"Authorization": "AWS4-HMAC-SHA256 Credential=invalid"}
+    )
+    assert resp.status_code == 403, resp.text
+
+
 @pytest.mark.parametrize("delimiter", [None, "/"])
 def test_list_start_after_before_prefix(hs5: Hs5Runner, delimiter: Optional[str]):
     """StartAfter/Marker sorting before Prefix must not end the listing early"""

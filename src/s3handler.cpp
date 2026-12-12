@@ -565,6 +565,13 @@ std::optional<std::string> checkSigQueryStringV2(S3Handler* s3handler, HTTPMessa
     return itAccessKey->second;
 }
 
+// Request has a presigned URL signature (SigV4 or SigV2) in its query parameters
+bool hasQueryStringSignature(const HTTPMessage& headers)
+{
+    return headers.hasQueryParam("X-Amz-Signature") || headers.hasQueryParam("X-Amz-Credential") ||
+           headers.hasQueryParam("Signature") || headers.hasQueryParam("AWSAccessKeyId");
+}
+
 std::optional<std::string> checkSigImpl(
     S3Handler* s3handler,
     HTTPMessage& headers,
@@ -596,7 +603,8 @@ std::optional<std::string> checkSigImpl(
 
     const auto& authorization = headers.getHeaders().getSingleOrEmpty(proxygen::HTTP_HEADER_AUTHORIZATION);
 
-    if (authorization.empty())
+    // Like S3, signed requests are always checked, even if they are allowed via public access
+    if (authorization.empty() && !hasQueryStringSignature(headers))
     {
         if (isAuthorized(ressource, action, ""))
         {
@@ -4090,6 +4098,59 @@ std::pair<int64_t, int64_t> parseRange(const std::string_view range, int64_t fil
     return std::make_pair(start, end);
 }
 
+bool S3Handler::parseResponseOverrides(proxygen::HTTPMessage& headers, const std::string& accessKey)
+{
+    const std::pair<const char*, std::optional<std::string> ResponseOverrides::*> params[] = {
+        { "response-content-type", &ResponseOverrides::contentType },
+        { "response-content-language", &ResponseOverrides::contentLanguage },
+        { "response-expires", &ResponseOverrides::expires },
+        { "response-cache-control", &ResponseOverrides::cacheControl },
+        { "response-content-disposition", &ResponseOverrides::contentDisposition },
+        { "response-content-encoding", &ResponseOverrides::contentEncoding },
+    };
+
+    for (const auto& [paramName, member] : params)
+    {
+        const auto escapedVal = headers.getQueryParamPtr(paramName);
+        if (escapedVal == nullptr)
+            continue;
+
+        std::optional<std::string> val;
+        try
+        {
+            val = folly::uriUnescape<std::string>(*escapedVal, folly::UriEscapeMode::QUERY);
+        }
+        catch (const std::invalid_argument&)
+        {
+        }
+
+        if (!val || std::any_of(val->begin(), val->end(), [](const char ch)
+                                { return (static_cast<unsigned char>(ch) < 0x20 && ch != '\t') || ch == 0x7f; }))
+        {
+            auto resp = responseBuilderWithCors(400, "Bad request");
+            sendWithBody(resp, headers.getMethod() == HTTPMethod::HEAD,
+                         s3errorXml(S3ErrorCode::InvalidArgument, fmt::format("Invalid value for {}", paramName), fullKeyPath(), ""));
+            return false;
+        }
+
+        if (accessKey.empty())
+        {
+            // Like S3, response header overrides are not allowed for anonymous requests
+            auto resp = responseBuilderWithCors(400, "Bad request");
+            sendWithBody(resp, headers.getMethod() == HTTPMethod::HEAD,
+                         s3errorXml(S3ErrorCode::InvalidRequest, "Request specific response headers cannot be used for anonymous GET requests.", fullKeyPath(), ""));
+            return false;
+        }
+
+        if (!responseOverrides)
+            responseOverrides = std::make_unique<ResponseOverrides>();
+
+        (*responseOverrides).*member = *val;
+    }
+
+    return true;
+}
+
 void S3Handler::getObject(proxygen::HTTPMessage& headers, const std::string& accessKey)
 {
     assertRequestOwner();
@@ -4106,6 +4167,9 @@ void S3Handler::getObject(proxygen::HTTPMessage& headers, const std::string& acc
         return;
     }
     const auto checksumModeEnabled = checksumModeStr == "ENABLED";
+
+    if (!parseResponseOverrides(headers, accessKey))
+        return;
 
     auto prepareFunc =
         [evb, accessKey, range = headers.getHeaders().getSingleOrEmpty(proxygen::HTTP_HEADER_RANGE), partNumberStr = partNumberStrPtr ? std::optional<std::string>(*partNumberStrPtr) : std::nullopt, checksumModeEnabled](const std::shared_ptr<S3Handler>& self) RELEASE(self->requestOwner)
@@ -4338,7 +4402,7 @@ void S3Handler::getObject(proxygen::HTTPMessage& headers, const std::string& acc
                     if(partsCount)
                         resp.header("x-amz-mp-parts-count", std::to_string(*partsCount));
 
-                    ObjMetadata::addRespHeaders(objMetadata.get(), resp);
+                    ObjMetadata::addRespHeaders(objMetadata.get(), resp, self->responseOverrides.get());
 
                     if(!versionId.empty())
                         resp.header("x-amz-version-id", versionId);
