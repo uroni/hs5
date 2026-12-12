@@ -1,5 +1,6 @@
 # Copyright Martin Raiber. All Rights Reserved.
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import datetime
 import json
 import threading
 import time
@@ -874,6 +875,8 @@ def test_amqp_s3_changes(tmp_path: Path, testrun_uid: str):
         conn = connect(runner)
         ch = conn.channel()
 
+        message_ids = set()
+
         def next_record(queue="s3events", expected_bucket=bucket) -> dict:
             method, props, body = get_msg(ch, queue, auto_ack=True)
             assert props.content_type == "application/json"
@@ -881,6 +884,20 @@ def test_amqp_s3_changes(tmp_path: Path, testrun_uid: str):
             records = json.loads(body)["Records"]
             assert len(records) == 1
             rec = records[0]
+            # Event name as header
+            assert props.headers == {"eventName": rec["eventName"]}
+            # Timestamp of the event
+            event_time = datetime.datetime.strptime(
+                rec["eventTime"], "%Y-%m-%dT%H:%M:%S.%f%z"
+            )
+            assert props.timestamp == int(event_time.timestamp())
+            # Message id unique per event (same for the queues): sequencer and
+            # a counter
+            seq, counter = props.message_id.split("-")
+            assert seq == rec["s3"]["object"]["sequencer"]
+            assert counter.isdigit()
+            assert (props.message_id, queue) not in message_ids
+            message_ids.add((props.message_id, queue))
             # Fields of S3 event notifications
             assert rec.keys() == {
                 "eventVersion",

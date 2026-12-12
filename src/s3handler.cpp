@@ -87,6 +87,9 @@ namespace
 {
     const std::string s3ChangesAmqpVhost = "/";
 
+    // Number of S3 changes (in this process), to make message ids unique
+    std::atomic<uint64_t> s3ChangeCounter{ 0 };
+
     int64_t s3ChangeTimeNs()
     {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -174,7 +177,17 @@ namespace
                 object["eTag"] = event.etag;
             if (!event.versionId.empty())
                 object["versionId"] = event.versionId;
-            object["sequencer"] = fmt::format("{:016X}", timeNs);
+            const auto sequencer = fmt::format("{:016X}", timeNs);
+            object["sequencer"] = sequencer;
+
+            // Unique per event: sequencer (not unique by itself) and a counter
+            const AmqpServer::ServerMessageProps props = {
+                .contentType = "application/json",
+                .messageId = fmt::format("{}-{}", sequencer, s3ChangeCounter.fetch_add(1, std::memory_order_relaxed)),
+                .timestamp = static_cast<uint64_t>(timeNs / 1000000000),
+                // For filtering without parsing the body (e.g. via a headers exchange)
+                .headers = { { "eventName", std::string(event.eventName) } },
+            };
 
             // configurationId: Name of the queue
             const auto makeBody = [&](const std::string& configurationId)
@@ -200,7 +213,7 @@ namespace
             auto* tail = &frags;
             for (const auto& queue : s3ChangesAmqp.queues)
             {
-                auto frag = server->prepareLinkedPublish(queue, "application/json", makeBody(queue->name));
+                auto frag = server->prepareLinkedPublish(queue, props, makeBody(queue->name));
                 if (!frag)
                 {
                     XLOGF(WARN, "Error posting S3 change {} of object {} to AMQP queue {}", event.eventName, event.key, queue->name);

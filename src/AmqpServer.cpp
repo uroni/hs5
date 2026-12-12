@@ -3833,7 +3833,7 @@ std::shared_ptr<AmqpServer::Queue> AmqpServer::declareServerQueue(const std::str
     return queue;
 }
 
-std::unique_ptr<SingleFileStorage::SFragInfo> AmqpServer::prepareLinkedPublish(const std::shared_ptr<Queue>& queue, const std::string& contentType,
+std::unique_ptr<SingleFileStorage::SFragInfo> AmqpServer::prepareLinkedPublish(const std::shared_ptr<Queue>& queue, const ServerMessageProps& props,
                                                                                const std::string_view body)
 {
     {
@@ -3844,9 +3844,18 @@ std::unique_ptr<SingleFileStorage::SFragInfo> AmqpServer::prepareLinkedPublish(c
     const auto version = queue->nextVersion.fetch_add(1, std::memory_order_relaxed);
 
     BasicProps basic;
-    basic.contentType = contentType;
+    basic.contentType = props.contentType;
     basic.deliveryMode = 2;
-    basic.timestamp = static_cast<uint64_t>(nowMs() / 1000);
+    if (!props.messageId.empty())
+        basic.messageId = props.messageId;
+    basic.timestamp = props.timestamp.value_or(static_cast<uint64_t>(nowMs() / 1000));
+    if (!props.headers.empty())
+    {
+        FieldTable headers;
+        for (const auto& [name, val] : props.headers)
+            headers.emplace_back(name, stringValue(val));
+        basic.headers = std::move(headers);
+    }
     // Like published to the default exchange
     const auto meta = serializeMessageMeta("", queue->name, serializeBasicProps(basic), nowMs());
 

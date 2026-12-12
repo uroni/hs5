@@ -67,12 +67,24 @@ public:
     // Returns nullptr on error
     std::shared_ptr<Queue> declareServerQueue(const std::string& vhost, const std::string& name) EXCLUDES(mutex);
 
+    // Properties of a message published by the server itself
+    struct ServerMessageProps
+    {
+        std::string contentType;
+        // message-id property (not set if empty)
+        std::string messageId;
+        // timestamp property (seconds since epoch; publish time if not set)
+        std::optional<uint64_t> timestamp;
+        // String headers (header table not set if empty)
+        std::vector<std::pair<std::string, std::string>> headers;
+    };
+
     // Publishing a message from the server itself (not a client, e.g. S3 change notifications) to queue (from
     // declareServerQueue, like via the default exchange), linked to a storage change: Stores the message data and
     // returns the frag info adding the message, to be linked to the storage change (so it is added in the same commit,
     // and only if the change is applied). The message is persistent (delivery mode 2). Returns nullptr on error or if
     // the queue was deleted
-    std::unique_ptr<SingleFileStorage::SFragInfo> prepareLinkedPublish(const std::shared_ptr<Queue>& queue, const std::string& contentType,
+    std::unique_ptr<SingleFileStorage::SFragInfo> prepareLinkedPublish(const std::shared_ptr<Queue>& queue, const ServerMessageProps& props,
                                                                        std::string_view body);
     // The storage change the message added by the frag info with fn (from prepareLinkedPublish for queue) was linked
     // to was applied: Makes the message ready for delivery
