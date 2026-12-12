@@ -93,8 +93,22 @@ jobs:
           name: hs5-${{ matrix.os }}-${{ matrix.variant }}
           path: ${{ env.HS5_BINARY }}
 
+      - name: Extract release notes from changelog
+        run: |
+          awk -v tag="${GITHUB_REF_NAME}" '
+            $0 == "## " tag { found = 1; next }
+            found && /^## / { exit }
+            found && /^\*Released / { next }
+            found && /^\{% (end)?raw %\}$/ { next }
+            found { print }
+          ' homepage/_tabs/changelog.md | sed -e '/./,$!d' > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            echo "::warning::No changelog section for ${GITHUB_REF_NAME} in homepage/_tabs/changelog.md"
+          fi
+
       - name: Create Release
         uses: ncipollo/release-action@v1
         with:
          allowUpdates: true
          artifacts: "hs5*.xz"
+         bodyFile: release-notes.md
