@@ -1923,7 +1923,8 @@ enum class S3ErrorCode
     EntityTooSmall,
     SignatureDoesNotMatch,
     InvalidPolicyDocument,
-    MaxPostPreDataLengthExceeded
+    MaxPostPreDataLengthExceeded,
+    BadRequest
 };
 
 std::string_view s3errorCodeToStr(const S3ErrorCode code)
@@ -1980,6 +1981,8 @@ std::string_view s3errorCodeToStr(const S3ErrorCode code)
             return "MaxPostPreDataLengthExceeded";
         case S3ErrorCode::NoSuchUpload:
             return "NoSuchUpload";
+        case S3ErrorCode::BadRequest:
+            return "BadRequest";
         default:
             return "InternalError";
     }
@@ -2035,6 +2038,8 @@ std::string_view s3errorMsg(const S3ErrorCode code)
             return "Your POST request fields preceding the upload file were too large.";
         case S3ErrorCode::NoSuchUpload:
             return "The specified multipart upload does not exist. The upload ID might be invalid, or the multipart upload might have been aborted or completed.";
+        case S3ErrorCode::BadRequest:
+            return "Bad Request";
         default:
             return "We encountered an internal error. Please try again.";
     }
@@ -6794,19 +6799,50 @@ void S3Handler::putObjectLockConfiguration(proxygen::HTTPMessage& headers)
 
 void S3Handler::optionsObject(proxygen::HTTPMessage& headers)
 {
+    const auto& origin = headers.getHeaders().getSingleOrEmpty(HTTPHeaderCode::HTTP_HEADER_ORIGIN);
+    if (origin.empty())
+    {
+        ResponseBuilder(downstream())
+            .status(400, "Bad Request")
+            .body(s3errorXml(S3ErrorCode::BadRequest, "Insufficient information. Origin request header needed.", fullKeyPath(), ""))
+            .sendWithEOM();
+        return;
+    }
+
+    const auto& requestMethod = headers.getHeaders().getSingleOrEmpty(HTTPHeaderCode::HTTP_HEADER_ACCESS_CONTROL_REQUEST_METHOD);
+    if (requestMethod.empty())
+    {
+        ResponseBuilder(downstream())
+            .status(400, "Bad Request")
+            .body(s3errorXml(S3ErrorCode::BadRequest, "Invalid Access-Control-Request-Method: null", fullKeyPath(), ""))
+            .sendWithEOM();
+        return;
+    }
+
     const auto bucketName = buckets::getBucketName(keyInfo.bucketId);
     const auto bucketInfoOpt = buckets::getBucketInfo(bucketName);
     if (!bucketInfoOpt)
+    {
+        XLOGF(INFO, "Bucket {} not found", bucketName);
+        ResponseBuilder(downstream())
+            .status(404, "Not found")
+            .body(s3errorXml(S3ErrorCode::NoSuchBucket, "", bucketName, ""))
+            .sendWithEOM();
         return;
+    }
     const auto& bucketInfo = bucketInfoOpt.value();
 
-    const auto allowHeadersStr = headers.getHeaders().getSingleOrEmpty(HTTPHeaderCode::HTTP_HEADER_ACCESS_CONTROL_ALLOW_HEADERS);
-    const auto requestMethod = headers.getHeaders().getSingleOrEmpty(HTTPHeaderCode::HTTP_HEADER_ACCESS_CONTROL_REQUEST_METHOD);
-    const auto origin = headers.getHeaders().getSingleOrEmpty(HTTPHeaderCode::HTTP_HEADER_ORIGIN);
+    const auto allowHeadersStr = headers.getHeaders().getSingleOrEmpty(HTTPHeaderCode::HTTP_HEADER_ACCESS_CONTROL_REQUEST_HEADERS);
 
     std::vector<std::string_view> allowHeaders;
     if (!allowHeadersStr.empty())
         folly::split(",", allowHeadersStr, allowHeaders);
+
+    const auto headerMatch = [](const std::vector<std::string>& allowed, const std::string_view val)
+    {
+        return std::any_of(allowed.begin(), allowed.end(), [val](const std::string& pattern)
+                           { return buckets::corsWildcardMatch(pattern, val); });
+    };
 
     const auto ruleMatch = [](const std::vector<std::string>& allowed, const std::string_view val) -> std::optional<std::string_view>
     {
@@ -6827,20 +6863,21 @@ void S3Handler::optionsObject(proxygen::HTTPMessage& headers)
 
     for (const auto& rule : bucketInfo.corsRules)
     {
-        auto methodMatch = ruleMatch(rule.allowedMethods, requestMethod);
-        if (!methodMatch && !requestMethod.empty())
+        if (!ruleMatch(rule.allowedMethods, requestMethod))
             continue;
 
         auto originMatch = ruleMatch(rule.allowedOrigins, origin);
-        if (!originMatch && !origin.empty())
+        if (!originMatch)
             continue;
 
         bool noAllowHeaderMatch = false;
-        std::optional<std::string_view> allowHeaderMatch;
-        for (const auto& allowHeader : allowHeaders)
+        for (const auto& allowHeaderTok : allowHeaders)
         {
-            allowHeaderMatch = ruleMatch(rule.allowedHeaders, asciiToLower(allowHeader));
-            if (!allowHeaderMatch)
+            const auto allowHeader = folly::trimWhitespace(allowHeaderTok);
+            if (allowHeader.empty())
+                continue;
+
+            if (!headerMatch(rule.allowedHeaders, asciiToLower(std::string_view(allowHeader.data(), allowHeader.size()))))
             {
                 noAllowHeaderMatch = true;
                 break;
@@ -6855,20 +6892,17 @@ void S3Handler::optionsObject(proxygen::HTTPMessage& headers)
 
         if (!rule.allowedMethods.empty())
             resp.header(HTTPHeaderCode::HTTP_HEADER_ACCESS_CONTROL_ALLOW_METHODS, folly::join(", ", rule.allowedMethods));
-        if (originMatch)
+        if (*originMatch == "*")
         {
-            if (*originMatch == "*")
-            {
-                resp.header(HTTPHeaderCode::HTTP_HEADER_ACCESS_CONTROL_ALLOW_ORIGIN, "*");
-            }
-            else
-            {
-                resp.header(HTTPHeaderCode::HTTP_HEADER_ACCESS_CONTROL_ALLOW_ORIGIN, origin);
-                resp.header(HTTPHeaderCode::HTTP_HEADER_VARY, "Origin");
-            }
+            resp.header(HTTPHeaderCode::HTTP_HEADER_ACCESS_CONTROL_ALLOW_ORIGIN, "*");
         }
-        if (!rule.allowedHeaders.empty())
-            resp.header(HTTPHeaderCode::HTTP_HEADER_ACCESS_CONTROL_ALLOW_HEADERS, folly::join(", ", rule.allowedHeaders));
+        else
+        {
+            resp.header(HTTPHeaderCode::HTTP_HEADER_ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+            resp.header(HTTPHeaderCode::HTTP_HEADER_VARY, "Origin");
+        }
+        if (!allowHeadersStr.empty())
+            resp.header(HTTPHeaderCode::HTTP_HEADER_ACCESS_CONTROL_ALLOW_HEADERS, allowHeadersStr);
         if (!rule.exposeHeaders.empty())
             resp.header(HTTPHeaderCode::HTTP_HEADER_ACCESS_CONTROL_EXPOSE_HEADERS, folly::join(", ", rule.exposeHeaders));
         if (!rule.maxAgeSeconds.empty())

@@ -6085,7 +6085,7 @@ def test_put_bucket_cors(hs5: Hs5Runner):
     assert resp.headers.get("Access-Control-Allow-Origin") == "*"
     assert "Vary" not in resp.headers
     assert resp.headers.get("Access-Control-Allow-Methods") == "GET, POST"
-    assert resp.headers.get("Access-Control-Allow-Headers") == "*"
+    assert resp.headers.get("Access-Control-Allow-Headers") == "X-Custom-Header"
     assert resp.headers.get("Access-Control-Expose-Headers") == "ETag"
     assert resp.headers.get("Access-Control-Max-Age") == "3000"
 
@@ -6186,6 +6186,106 @@ def test_cors_wildcard_origin(hs5: Hs5Runner):
     resp = requests.put(url, data=b"data", headers={"Origin": "https://example.org"})
     assert resp.status_code == 200, resp.text
     assert "Access-Control-Allow-Origin" not in resp.headers
+
+
+def test_cors_preflight_request_headers(hs5: Hs5Runner):
+    s3_client = hs5.get_s3_client()
+    bucket = hs5.testbucketname()
+
+    s3_client.put_bucket_cors(
+        Bucket=bucket,
+        CORSConfiguration={
+            "CORSRules": [
+                {
+                    "AllowedOrigins": ["https://app.example.com"],
+                    "AllowedMethods": ["PUT"],
+                    "AllowedHeaders": ["Content-Type", "x-amz-meta-*"],
+                }
+            ]
+        },
+    )
+
+    def preflight(request_headers: Optional[str]) -> requests.Response:
+        headers = {
+            "Origin": "https://app.example.com",
+            "Access-Control-Request-Method": "PUT",
+        }
+        if request_headers is not None:
+            headers["Access-Control-Request-Headers"] = request_headers
+        return requests.options(f"{hs5.get_url()}/{bucket}/obj.txt", headers=headers)
+
+    # Case insensitive, with whitespace after the comma, wildcard match
+    resp = preflight("Content-Type, X-Amz-Meta-File-Id,x-amz-meta-user-id")
+    assert resp.status_code == 200, resp.text
+    assert resp.headers.get("Access-Control-Allow-Origin") == "https://app.example.com"
+    assert (
+        resp.headers.get("Access-Control-Allow-Headers")
+        == "Content-Type, X-Amz-Meta-File-Id,x-amz-meta-user-id"
+    )
+
+    resp = preflight(None)
+    assert resp.status_code == 200, resp.text
+    assert "Access-Control-Allow-Headers" not in resp.headers
+
+    # Header not allowed by the rule
+    resp = preflight("content-type, x-custom-header")
+    assert resp.status_code == 403
+    assert "Access-Control-Allow-Origin" not in resp.headers
+
+    # Wildcard needs the prefix
+    resp = preflight("x-amz-met")
+    assert resp.status_code == 403
+
+    # Preflight to missing bucket
+    for path in ["/missing-bucket", "/missing-bucket/obj.txt"]:
+        resp = requests.options(
+            hs5.get_url() + path,
+            headers={
+                "Origin": "https://app.example.com",
+                "Access-Control-Request-Method": "PUT",
+            },
+            timeout=10,
+        )
+        assert resp.status_code == 404
+
+
+def test_cors_preflight_missing_headers(hs5: Hs5Runner):
+    """Like S3, a preflight without Origin or Access-Control-Request-Method is a bad request"""
+    s3_client = hs5.get_s3_client()
+    bucket = hs5.testbucketname()
+
+    s3_client.put_bucket_cors(
+        Bucket=bucket,
+        CORSConfiguration={
+            "CORSRules": [
+                {
+                    "AllowedOrigins": ["*"],
+                    "AllowedMethods": ["GET", "PUT"],
+                    "AllowedHeaders": ["*"],
+                }
+            ]
+        },
+    )
+
+    for path in [f"/{bucket}", f"/{bucket}/obj.txt"]:
+        for headers in [
+            {},
+            {"Access-Control-Request-Method": "PUT"},
+            {"Origin": "https://app.example.com"},
+        ]:
+            resp = requests.options(hs5.get_url() + path, headers=headers)
+            assert resp.status_code == 400, (path, headers)
+            assert "<Code>BadRequest</Code>" in resp.text
+            assert "Access-Control-Allow-Origin" not in resp.headers
+
+        resp = requests.options(
+            hs5.get_url() + path,
+            headers={
+                "Origin": "https://app.example.com",
+                "Access-Control-Request-Method": "PUT",
+            },
+        )
+        assert resp.status_code == 200, resp.text
 
 
 def test_cors_headers_on_object_writes(hs5: Hs5Runner):
@@ -6395,6 +6495,41 @@ def test_cors_get_object_attributes(hs5: Hs5Runner):
     )
 
 
+def test_cors_allowed_headers_normalized(hs5: Hs5Runner):
+    """Allowed headers are case insensitive (stored in lower case)"""
+    s3_client = hs5.get_s3_client()
+    bucket = hs5.testbucketname()
+
+    s3_client.put_bucket_cors(
+        Bucket=bucket,
+        CORSConfiguration={
+            "CORSRules": [
+                {
+                    "AllowedOrigins": ["*"],
+                    "AllowedMethods": ["PUT"],
+                    "AllowedHeaders": ["X-Amz-Meta-File-Id", "Content-Type"],
+                }
+            ]
+        },
+    )
+
+    rule = s3_client.get_bucket_cors(Bucket=bucket)["CORSRules"][0]
+    assert sorted(rule.get("AllowedHeaders", [])) == [
+        "content-type",
+        "x-amz-meta-file-id",
+    ]
+
+    resp = requests.options(
+        f"{hs5.get_url()}/{bucket}/obj.txt",
+        headers={
+            "Origin": "https://app.example.com",
+            "Access-Control-Request-Method": "PUT",
+            "Access-Control-Request-Headers": "x-amz-meta-file-id, CONTENT-TYPE",
+        },
+    )
+    assert resp.status_code == 200, resp.text
+
+
 def test_cors_actual_request_rule_matching(hs5: Hs5Runner):
     s3_client = hs5.get_s3_client()
     bucket = hs5.testbucketname()
@@ -6474,6 +6609,43 @@ def test_cors_actual_request_rule_matching(hs5: Hs5Runner):
     resp = requests.get(presigned("get_object"))
     assert resp.status_code == 200, resp.text
     assert "Access-Control-Allow-Origin" not in resp.headers
+
+
+def test_cors_preflight_rejected(hs5: Hs5Runner):
+    s3_client = hs5.get_s3_client()
+    bucket = hs5.testbucketname()
+    url = f"{hs5.get_url()}/{bucket}/obj.txt"
+    origin = "https://app.example.com"
+
+    def preflight(method: str) -> requests.Response:
+        return requests.options(
+            url, headers={"Origin": origin, "Access-Control-Request-Method": method}
+        )
+
+    # No CORS configuration
+    resp = preflight("PUT")
+    assert resp.status_code == 403
+    assert "Access-Control-Allow-Origin" not in resp.headers
+
+    s3_client.put_bucket_cors(
+        Bucket=bucket,
+        CORSConfiguration={
+            "CORSRules": [{"AllowedOrigins": [origin], "AllowedMethods": ["PUT"]}]
+        },
+    )
+
+    assert preflight("PUT").status_code == 200
+    resp = preflight("DELETE")
+    assert resp.status_code == 403
+    assert "Access-Control-Allow-Origin" not in resp.headers
+
+    # No CORS for objects without CORS configuration in other bucket
+    s3_client.create_bucket(Bucket="othercorsbucket")
+    resp = requests.options(
+        f"{hs5.get_url()}/othercorsbucket/obj.txt",
+        headers={"Origin": origin, "Access-Control-Request-Method": "PUT"},
+    )
+    assert resp.status_code == 403
 
 
 @pytest.mark.parametrize("delimiter", [None, "/"])
