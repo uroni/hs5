@@ -359,7 +359,7 @@ int actionRun(std::vector<std::string> args)
                                      "Manual commit mode (default false)", cmd);
 
     TCLAP::SwitchArg redisDelayedCommitArg("", "redis-delayed-commit",
-                                          "Commit modifications via Redis after commit-after-ms, S3 modifications immediately (default false)", cmd);
+                                           "Commit modifications via Redis after commit-after-ms, S3 modifications immediately (default false)", cmd);
 
     TCLAP::ValueArg<int64_t> commitAfterMsArg("", "commit-after-ms",
                                               "If manual commit mode is enabled, commit after this time (default 30000ms)",
