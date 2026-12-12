@@ -7,6 +7,26 @@ title: Changelog
 
 Release notes for all HS5 releases. Binaries are available on the [GitHub releases page](https://github.com/uroni/hs5/releases).
 
+## 1.7.0
+
+*Released 2026-12-12* · [GitHub release](https://github.com/uroni/hs5/releases/tag/1.7.0)
+
+{% raw %}
+### New features
+
+ * [Add REDIS_DELAYED_COMMIT option to commit modifications via Redis after COMMIT_AFTER_MS while S3 modifications are committed immediately](https://github.com/uroni/hs5/commit/d2e63c79c3f3589da1e20e8eda011dbc7bb472d3)
+ * [Add message-id, timestamp and eventName headers to S3 change messages posted to AMQP queues](https://github.com/uroni/hs5/commit/48b0092fe0ff7b85fd0c08ecda6f32ca8e9e4ae5)
+ * [Support response-* header overrides (response-content-type etc.) in GetObject](https://github.com/uroni/hs5/commit/2de80cf173792b10b2e8459e5726c0d3beb87726)
+ * CORS improvements:
+   * [Add DeleteBucketCors](https://github.com/uroni/hs5/commit/74471fba0d1223f1bf5c0667baddb67676313afe)
+   * [Validate CORS rules and support origin/header wildcards](https://github.com/uroni/hs5/commit/9ba3c87ec905fa5b2efa9fe66b5567cb7e009d95)
+   * [Add CORS headers to object write responses](https://github.com/uroni/hs5/commit/96d66edd74103d18e054780989d365cf12258008)
+   * [Fix CORS preflight request header check and error responses](https://github.com/uroni/hs5/commit/598f155247ed9459f84671f60e8c4acaad0bf524)
+   * [Return NoSuchCORSConfiguration if bucket has no CORS rules](https://github.com/uroni/hs5/commit/f04c8089d91b0f5d3ad5dd9055f2ccfdd7ebbc66)
+
+**Full Changelog**: https://github.com/uroni/hs5/compare/1.6.0...1.7.0
+{% endraw %}
+
 ## 1.6.0
 
 *Released 2026-12-09* · [GitHub release](https://github.com/uroni/hs5/releases/tag/1.6.0)
