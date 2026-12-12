@@ -1034,6 +1034,7 @@ def test_amqp_s3_changes(tmp_path: Path, testrun_uid: str):
 
         # Messages are committed with the S3 change (restart() kills the server)
         s3.put_object(Bucket=bucket, Key="durable", Body=b"d")
+        runner.commit_storage(s3)
         runner.restart()
         conn = connect(runner)
         ch = conn.channel()
