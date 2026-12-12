@@ -3033,8 +3033,9 @@ void S3Handler::onRequest(std::unique_ptr<HTTPMessage> headers) noexcept
         }
 
         const auto resource = fmt::format("arn:aws:s3:::{}", path.substr(1));
+        const auto deleteCors = isDeleteBucket && headers->hasQueryParam("cors");
         const auto action = abortMultipart ? Action::AbortMultipartUpload
-                                           : (isDeleteBucket ? Action::DeleteBucket : Action::DeleteObject);
+                                           : (deleteCors ? Action::PutBucketCors : (isDeleteBucket ? Action::DeleteBucket : Action::DeleteObject));
 
         // TODO: Double-check that pre-signed delete is possible
         const auto accessKey = checkSig(this, *headers, "", resource, action, true);
@@ -3060,7 +3061,7 @@ void S3Handler::onRequest(std::unique_ptr<HTTPMessage> headers) noexcept
             bypassGovernance = *bypass;
         }
 
-        request_action = action;
+        request_action = deleteCors ? Action::DeleteBucketCors : action;
 
         parseMatchInfo(*headers, true, true);
 
@@ -3068,6 +3069,8 @@ void S3Handler::onRequest(std::unique_ptr<HTTPMessage> headers) noexcept
 
         if (abortMultipart)
             abortMultipartUpload(*headers, uploadId);
+        else if (deleteCors)
+            deleteBucketCors();
         else if (isDeleteBucket)
             deleteBucket(*headers);
         else
@@ -6992,6 +6995,32 @@ void S3Handler::optionsObject(proxygen::HTTPMessage& headers)
     ResponseBuilder(downstream())
         .status(403, "Forbidden")
         .sendWithEOM();
+}
+
+void S3Handler::deleteBucketCors()
+{
+    assertRequestOwner();
+    auto evb = folly::EventBaseManager::get()->getEventBase();
+
+    runInCpuThread(self,
+                   [evb](const std::shared_ptr<S3Handler>& self) RELEASE(self->requestOwner)
+                   {
+                       const auto bucketId = buckets::getBucket(self->keyInfo.key);
+                       if (!bucketId)
+                       {
+                           self->sendError(evb, self, 404, "Not found", S3ErrorCode::NoSuchBucket, "", self->keyInfo.key);
+                           return;
+                       }
+
+                       if (!buckets::replaceCorsRules(*bucketId, {}))
+                       {
+                           XLOGF(ERR, "Failed to delete CORS rules of bucket {}", self->keyInfo.key);
+                           self->sendError(evb, self, 500, "Internal error", S3ErrorCode::InternalError, "Failed to delete CORS rules", self->keyInfo.key);
+                           return;
+                       }
+
+                       self->sendResponse(evb, self, 204, "No Content");
+                   });
 }
 
 void S3Handler::deleteBucket(proxygen::HTTPMessage& headers)

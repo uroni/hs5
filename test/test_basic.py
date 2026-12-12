@@ -6047,6 +6047,54 @@ def test_get_bucket_cors_not_configured(hs5: Hs5Runner):
     assert exc.value.response.get("Error", {}).get("Code") == "NoSuchCORSConfiguration"
 
 
+def test_delete_bucket_cors(hs5: Hs5Runner):
+    s3_client = hs5.get_s3_client()
+    bucket = hs5.testbucketname()
+    url = f"{hs5.get_url()}/{bucket}/obj.txt"
+    origin = "https://app.example.com"
+
+    def preflight() -> requests.Response:
+        return requests.options(
+            url, headers={"Origin": origin, "Access-Control-Request-Method": "PUT"}
+        )
+
+    # Deleting a non-existing configuration succeeds (like S3)
+    resp = s3_client.delete_bucket_cors(Bucket=bucket)
+    assert resp.get("ResponseMetadata", {}).get("HTTPStatusCode") == 204
+
+    s3_client.put_bucket_cors(
+        Bucket=bucket,
+        CORSConfiguration={
+            "CORSRules": [{"AllowedOrigins": [origin], "AllowedMethods": ["PUT"]}]
+        },
+    )
+    assert preflight().status_code == 200
+
+    resp = s3_client.delete_bucket_cors(Bucket=bucket)
+    assert resp.get("ResponseMetadata", {}).get("HTTPStatusCode") == 204
+
+    with pytest.raises(ClientError) as exc:
+        s3_client.get_bucket_cors(Bucket=bucket)
+    assert exc.value.response.get("Error", {}).get("Code") == "NoSuchCORSConfiguration"
+
+    assert preflight().status_code == 403
+
+    # Actual requests no longer get CORS headers
+    presigned = s3_client.generate_presigned_url(
+        "put_object", Params={"Bucket": bucket, "Key": "obj.txt"}
+    )
+    resp = requests.put(presigned, data=b"data", headers={"Origin": origin})
+    assert resp.status_code == 200, resp.text
+    assert "Access-Control-Allow-Origin" not in resp.headers
+
+    # Bucket itself is still there
+    s3_client.head_bucket(Bucket=bucket)
+
+    with pytest.raises(ClientError) as exc:
+        s3_client.delete_bucket_cors(Bucket="missing-bucket")
+    assert exc.value.response.get("ResponseMetadata", {}).get("HTTPStatusCode") == 404
+
+
 def test_put_bucket_cors(hs5: Hs5Runner):
     s3_client = hs5.get_s3_client()
 

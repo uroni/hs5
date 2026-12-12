@@ -464,6 +464,7 @@ private:
     void deleteObject(proxygen::HTTPMessage& headers, const bool bypassGovernance) REQUIRES(httpThread, requestActive);
     void abortMultipartUpload(proxygen::HTTPMessage& headers, const std::string& uploadIdStr) REQUIRES(httpThread, requestActive);
     void deleteBucket(proxygen::HTTPMessage& headers) REQUIRES(httpThread, requestActive);
+    void deleteBucketCors() REQUIRES(httpThread, requestActive);
     void putBucketVersioning(proxygen::HTTPMessage& headers) REQUIRES(httpThread, requestActive, requestOwner);
     void putBucketCors(proxygen::HTTPMessage& headers) REQUIRES(httpThread, requestActive, requestOwner);
     void putObjectLegalHold(proxygen::HTTPMessage& headers) REQUIRES(httpThread, requestActive, requestOwner);

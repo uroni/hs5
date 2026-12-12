@@ -343,9 +343,16 @@ def test_add_user_for_bucket(hs5: Hs5Runner, action: str):
         s3.put_bucket_cors(Bucket="accessbucket", CORSConfiguration=cors_config)
         cors = s3.get_bucket_cors(Bucket="accessbucket")
         assert cors["CORSRules"][0]["AllowedMethods"] == ["GET"]
+        s3.delete_bucket_cors(Bucket="accessbucket")
     else:
         with pytest.raises(ClientError):
             s3.put_bucket_cors(Bucket="accessbucket", CORSConfiguration=cors_config)
+        # DeleteBucketCors needs PutBucketCORS, not DeleteObject/DeleteBucket
+        with pytest.raises(ClientError) as exc:
+            s3.delete_bucket_cors(Bucket="accessbucket")
+        assert (
+            exc.value.response.get("ResponseMetadata", {}).get("HTTPStatusCode") == 403
+        )
 
 
 def test_copy_source_permission(hs5: Hs5Runner):

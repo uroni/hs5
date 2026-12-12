@@ -62,7 +62,8 @@ enum class Action
     BypassGovernanceRetention = 55,
     GetBucketObjectLockConfiguration = 56,
     ListMultipartUploadParts = 57,
-    LastDummyAction = 58,
+    DeleteBucketCors = 58,
+    LastDummyAction = 59,
 };
 
 Action actionFromStr(const std::string_view action);

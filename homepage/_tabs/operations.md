@@ -35,6 +35,7 @@ are also accepted. Operations not listed here are not supported.
 | `PutBucketVersioning` | `PUT /{bucket}?versioning` | |
 | `GetBucketCors` | `GET /{bucket}?cors` | |
 | `PutBucketCors` | `PUT /{bucket}?cors` | At most 100 rules. CORS preflight (`OPTIONS`) requests are answered based on this configuration. |
+| `DeleteBucketCors` | `DELETE /{bucket}?cors` | Requires the `PutBucketCors` permission. |
 | `GetObjectLockConfiguration` | `GET /{bucket}?object-lock` | |
 | `PutObjectLockConfiguration` | `PUT /{bucket}?object-lock` | |
 {: .ops-table }

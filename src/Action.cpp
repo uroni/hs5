@@ -212,6 +212,8 @@ std::string actionToStr(const Action action)
             return "s3:PutBucketCORS";
         case Action::GetBucketCors:
             return "s3:GetBucketCORS";
+        case Action::DeleteBucketCors:
+            return "s3:DeleteBucketCORS";
         case Action::ListMultipartUploads:
             return "s3:ListMultipartUploads";
         case Action::ListMultipartUploadParts:
