@@ -1729,7 +1729,10 @@ def test_redis_delayed_commit(tmpdir: Path, testrun_uid: str):
         r = runner.get_redis_client()
         s3 = runner.get_s3_client()
         assert r.get("committed") == b"a"
-        assert s3.get_object(Bucket=runner.redis_bucket(), Key="s3obj")["Body"].read() == b"s3"
+        assert (
+            s3.get_object(Bucket=runner.redis_bucket(), Key="s3obj")["Body"].read()
+            == b"s3"
+        )
         assert r.get("uncommitted") is None
         assert r.lrange("ulist", 0, -1) == []
         assert r.hgetall("uhash") == {}
