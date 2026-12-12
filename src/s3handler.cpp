@@ -1924,6 +1924,7 @@ enum class S3ErrorCode
     SignatureDoesNotMatch,
     InvalidPolicyDocument,
     MaxPostPreDataLengthExceeded,
+    NoSuchCORSConfiguration,
     BadRequest
 };
 
@@ -1981,6 +1982,8 @@ std::string_view s3errorCodeToStr(const S3ErrorCode code)
             return "MaxPostPreDataLengthExceeded";
         case S3ErrorCode::NoSuchUpload:
             return "NoSuchUpload";
+        case S3ErrorCode::NoSuchCORSConfiguration:
+            return "NoSuchCORSConfiguration";
         case S3ErrorCode::BadRequest:
             return "BadRequest";
         default:
@@ -2038,6 +2041,8 @@ std::string_view s3errorMsg(const S3ErrorCode code)
             return "Your POST request fields preceding the upload file were too large.";
         case S3ErrorCode::NoSuchUpload:
             return "The specified multipart upload does not exist. The upload ID might be invalid, or the multipart upload might have been aborted or completed.";
+        case S3ErrorCode::NoSuchCORSConfiguration:
+            return "The CORS configuration does not exist";
         case S3ErrorCode::BadRequest:
             return "Bad Request";
         default:
@@ -3717,6 +3722,14 @@ void S3Handler::getBucketCors(proxygen::HTTPMessage& headers, const std::string&
     }
 
     const auto& bucketInfo = bucketInfoOpt.value();
+
+    if (bucketInfo.corsRules.empty())
+    {
+        responseBuilderWithCors(404, "Not found")
+            .body(s3errorXml(S3ErrorCode::NoSuchCORSConfiguration, "", bucket, ""))
+            .sendWithEOM();
+        return;
+    }
 
     std::string corsRulesXml;
 

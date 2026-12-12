@@ -6038,6 +6038,15 @@ def test_post_form_upload_fields_after_file(hs5: Hs5Runner):
     assert s3_client.get_object(Bucket=bucket, Key="after.bin")["Body"].read() == data
 
 
+def test_get_bucket_cors_not_configured(hs5: Hs5Runner):
+    s3_client = hs5.get_s3_client()
+
+    with pytest.raises(ClientError) as exc:
+        s3_client.get_bucket_cors(Bucket=hs5.testbucketname())
+    assert exc.value.response.get("ResponseMetadata", {}).get("HTTPStatusCode") == 404
+    assert exc.value.response.get("Error", {}).get("Code") == "NoSuchCORSConfiguration"
+
+
 def test_put_bucket_cors(hs5: Hs5Runner):
     s3_client = hs5.get_s3_client()
 
