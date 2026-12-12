@@ -449,7 +449,7 @@ private:
     void getBucketCors(proxygen::HTTPMessage& headers, const std::string& bucket) REQUIRES(httpThread, requestActive);
     void getBucketObjectLockConfiguration(proxygen::HTTPMessage& headers, const std::string& bucket) REQUIRES(httpThread, requestActive);
     void getCommitObject(proxygen::HTTPMessage& headers) REQUIRES(httpThread, requestActive);
-    bool parseResponseOverrides(proxygen::HTTPMessage& headers, const std::string& accessKey) REQUIRES(httpThread, requestActive);
+    bool parseResponseOverrides(proxygen::HTTPMessage& headers, const std::string& accessKey) REQUIRES(httpThread, requestActive, requestOwner);
     void getObject(proxygen::HTTPMessage& headers, const std::string& accessKey) REQUIRES(httpThread, requestActive);
     void getObjectAttributes(proxygen::HTTPMessage& headers, const std::string& accessKey) REQUIRES(httpThread, requestActive);
     void listParts(proxygen::HTTPMessage& headers) REQUIRES(httpThread, requestActive);
