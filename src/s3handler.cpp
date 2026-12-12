@@ -2629,7 +2629,7 @@ void S3Handler::onRequest(std::unique_ptr<HTTPMessage> headers) noexcept
             keyInfo.key = bucketName;
         }
         else if (!setKeyInfoFromPath(*headers, path,
-                                     (headers->hasQueryParam("legal-hold") || headers->hasQueryParam("retention")) ? headers->getQueryParamPtr("versionId") : nullptr, false))
+                                     (headers->hasQueryParam("legal-hold") || headers->hasQueryParam("retention")) ? headers->getQueryParamPtr("versionId") : nullptr, true))
             return;
 
         const auto copySource = headers->getHeaders().getSingleOrEmpty("x-amz-copy-source");
@@ -3030,7 +3030,7 @@ void S3Handler::onRequest(std::unique_ptr<HTTPMessage> headers) noexcept
             return;
         }
 
-        if (!isDeleteBucket && !setKeyInfoFromPath(*headers, path, abortMultipart ? nullptr : headers->getQueryParamPtr("versionId"), false))
+        if (!isDeleteBucket && !setKeyInfoFromPath(*headers, path, abortMultipart ? nullptr : headers->getQueryParamPtr("versionId"), true))
             return;
 
         bool bypassGovernance = false;
@@ -3127,6 +3127,8 @@ void S3Handler::onRequest(std::unique_ptr<HTTPMessage> headers) noexcept
                 return;
             }
 
+            setCorsAllowOrigin(*headers, *bucketInfo);
+
             keyInfo.bucketId = bucketInfo->id;
             keyInfo.versioning = bucketInfo->versioning;
 
@@ -3169,7 +3171,7 @@ void S3Handler::onRequest(std::unique_ptr<HTTPMessage> headers) noexcept
         if (headers->getQueryStringAsStringPiece() == uploadsStr ||
             headers->hasQueryParam("uploads"))
         {
-            if (!setKeyInfoFromPath(*headers, path, nullptr, false))
+            if (!setKeyInfoFromPath(*headers, path, nullptr, true))
                 return;
 
             const auto resource = fmt::format("arn:aws:s3:::{}", path.substr(1));
@@ -3211,7 +3213,7 @@ void S3Handler::onRequest(std::unique_ptr<HTTPMessage> headers) noexcept
         }
         else if (headers->hasQueryParam("uploadId"))
         {
-            if (!setKeyInfoFromPath(*headers, path, nullptr, false))
+            if (!setKeyInfoFromPath(*headers, path, nullptr, true))
                 return;
 
             const auto payloadOpt = initPayloadHash(*headers);
@@ -3379,6 +3381,8 @@ void S3Handler::onRequest(std::unique_ptr<HTTPMessage> headers) noexcept
 
             const auto& bucketInfo = bucketInfoOpt.value();
 
+            setCorsAllowOrigin(*headers, bucketInfo);
+
             keyInfo.bucketId = bucketInfo.id;
             keyInfo.version = 0;
             keyInfo.versioning = bucketInfo.versioning;
@@ -3487,7 +3491,7 @@ bool S3Handler::setKeyInfoFromPath(proxygen::HTTPMessage& headers, const std::st
 
     if (setCorsHeader)
     {
-        setCorsAllowOrigin(headers, bucketName);
+        setCorsAllowOrigin(headers, bucketInfo);
     }
 
     keyInfo.bucketId = bucketInfo.id;
@@ -4660,9 +4664,6 @@ void S3Handler::getObjectAttributes(proxygen::HTTPMessage& headers, const std::s
                     if(self->keyInfo.version!=0)
                         resp.header("x-amz-version-id", self->sfs().encrypt_id(self->keyInfo.version));
 
-                    if(!self->corsAllowOrigin.empty())
-                        resp.header(HTTPHeaderCode::HTTP_HEADER_ACCESS_CONTROL_ALLOW_ORIGIN, self->corsAllowOrigin);
-
                     resp.body(output).sendWithEOM();
                     self->setFinished(); });
                    });
@@ -5552,8 +5553,7 @@ void S3Handler::finalizeMultipartUpload()
                                                       {
                                                 self->assertActive();
                                                 const auto bucket = buckets::getBucketName(self->keyInfo.bucketId);
-                        ResponseBuilder resp(self->downstream());
-                        resp.status(200, "OK");
+                        auto resp = self->responseBuilderWithCors(200, "OK");
                         if(self->keyInfo.withVersioning() && self->keyInfo.version != 0)
                             resp.header("x-amz-version-id", self->sfs().encrypt_id(self->keyInfo.version));
                         resp.body(fmt::format("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
@@ -6151,8 +6151,7 @@ void S3Handler::deleteObjects()
     if (deleteObjectsData->objects.size() > 1000)
     {
         XLOGF(WARN, "Too many objects to delete: {}", deleteObjectsData->objects.size());
-        ResponseBuilder(downstream())
-            .status(400, "Bad Request")
+        responseBuilderWithCors(400, "Bad Request")
             .body(s3errorXml(S3ErrorCode::InvalidArgument, "Too many objects specified for deletion. Maximum is 1000.", "", ""))
             .sendWithEOM();
         setFinished();
@@ -6563,21 +6562,18 @@ void S3Handler::deleteObject(proxygen::HTTPMessage& headers, const bool bypassGo
                     {
                         // Does not happen since we use DelNoCheck, instead of Del
                         XLOGF(INFO, "Removing object '{}' not found", self->keyInfo.key);
-                        ResponseBuilder(self->downstream())
-                            .status(204, "No Content")
+                        self->responseBuilderWithCors(204, "No Content")
                             .sendWithEOM();
                     }
                     else if(res!=0)
                     {
                         XLOGF(INFO, "Removing object '{}' err {}", self->keyInfo.key, res);
-                        ResponseBuilder(self->downstream())
-                            .status(500, "Internal error")
+                        self->responseBuilderWithCors(500, "Internal error")
                             .sendWithEOM();
                     }
                     else
                     {
-                        ResponseBuilder resp(self->downstream());
-                        resp.status(204, "No Content");
+                        auto resp = self->responseBuilderWithCors(204, "No Content");
                         if(hasVersionId)
                             resp.header("x-amz-version-id", self->sfs().encrypt_id(self->keyInfo.version));
                         if(deleteMarker)
@@ -8837,8 +8833,7 @@ void S3Handler::finalizePutObject(folly::EventBase* evb, std::shared_ptr<S3Handl
                     resp.header("x-amz-version-id", sfs().encrypt_id(keyInfo.version));
                 if(copySourceVersion != 0)
                     resp.header("x-amz-copy-source-version-id", sfs().encrypt_id(copySourceVersion));
-                if(!corsAllowOrigin.empty())
-                    resp.header(HTTPHeaderCode::HTTP_HEADER_ACCESS_CONTROL_ALLOW_ORIGIN, corsAllowOrigin);
+                addCorsHeaders(resp);
                 if(request_action==Action::UploadPartCopy)
                 {
                     auto bodyStr = fmt::format("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
@@ -10335,8 +10330,7 @@ namespace
 
 void S3Handler::postObjectFail(const uint16_t status, const std::string& statusMsg, const S3ErrorCode code, const std::string_view msg)
 {
-    ResponseBuilder(downstream())
-        .status(status, statusMsg)
+    responseBuilderWithCors(status, statusMsg)
         .body(s3errorXml(code, msg, "", ""))
         .sendWithEOM();
     postObjectData->state = PostObjectState::Error;
@@ -10599,8 +10593,7 @@ void S3Handler::postObject()
     {
         XLOGF(INFO, "PostObject policy check failed for bucket {} key {}: {}", bucketName, keyInfo.key, policyRes->errorMsg);
         sigCheckFailed();
-        ResponseBuilder(downstream())
-            .status(policyRes->errorStatus, policyRes->errorStatus == 403 ? "Forbidden" : (policyRes->errorStatus == 501 ? "Not Implemented" : "Bad request"))
+        responseBuilderWithCors(policyRes->errorStatus, policyRes->errorStatus == 403 ? "Forbidden" : (policyRes->errorStatus == 501 ? "Not Implemented" : "Bad request"))
             .body(s3errorXml(*policyRes->error, policyRes->errorMsg, fullKeyPath(), ""))
             .sendWithEOM();
         postObjectData->state = PostObjectState::Error;
@@ -10621,8 +10614,7 @@ void S3Handler::postObject()
     if (!authorized)
     {
         XLOGF(WARN, "Unauthorized PostObject request for bucket {} key {} access key {}", bucketName, keyInfo.key, policyRes ? policyRes->accessKey : std::string());
-        ResponseBuilder(downstream())
-            .status(403, "Forbidden")
+        responseBuilderWithCors(403, "Forbidden")
             .body(s3errorXml(S3ErrorCode::AccessDenied, "", fullKeyPath(), ""))
             .sendWithEOM();
         postObjectData->state = PostObjectState::Error;
@@ -10738,6 +10730,7 @@ void S3Handler::setCorsAllowOrigin(proxygen::HTTPMessage& headers, const buckets
             continue;
 
         corsAllowOrigin = *allowedOrigin;
+        corsExposeHeaders = folly::join(", ", corsRule.exposeHeaders);
         return;
     }
 }
@@ -10746,7 +10739,18 @@ proxygen::ResponseBuilder S3Handler::responseBuilderWithCors(uint16_t code, cons
 {
     auto builder = ResponseBuilder(downstream());
     builder.status(code, message);
-    if (!corsAllowOrigin.empty())
-        builder.header(HTTPHeaderCode::HTTP_HEADER_ACCESS_CONTROL_ALLOW_ORIGIN, corsAllowOrigin);
+    addCorsHeaders(builder);
     return builder;
+}
+
+void S3Handler::addCorsHeaders(proxygen::ResponseBuilder& resp)
+{
+    if (corsAllowOrigin.empty())
+        return;
+
+    resp.header(HTTPHeaderCode::HTTP_HEADER_ACCESS_CONTROL_ALLOW_ORIGIN, corsAllowOrigin);
+    if (!corsExposeHeaders.empty())
+        resp.header(HTTPHeaderCode::HTTP_HEADER_ACCESS_CONTROL_EXPOSE_HEADERS, corsExposeHeaders);
+    if (corsAllowOrigin != "*")
+        resp.header(HTTPHeaderCode::HTTP_HEADER_VARY, "Origin");
 }

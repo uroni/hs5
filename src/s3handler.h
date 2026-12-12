@@ -560,6 +560,8 @@ private:
     void freeCopyExtents() REQUIRES(requestOwner) RELEASE(pendingCleanup);
 
     proxygen::ResponseBuilder responseBuilderWithCors(uint16_t code, const std::string& message) REQUIRES(httpThread, requestActive);
+    // Adds the CORS headers of the matched bucket CORS rule (if any) to a non-preflight response
+    void addCorsHeaders(proxygen::ResponseBuilder& resp) REQUIRES(httpThread);
 
     // Owning reference to this handler while the request is active. Reset in requestComplete/onError.
     // Code on other threads must keep the handler alive with its own copy, handed over from the HTTP thread
@@ -876,4 +878,5 @@ private:
 #endif
 
     std::string corsAllowOrigin GUARDED_BY(httpThread);
+    std::string corsExposeHeaders GUARDED_BY(httpThread);
 };

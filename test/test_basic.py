@@ -6093,6 +6093,294 @@ def test_put_bucket_cors(hs5: Hs5Runner):
     assert obj["ResponseMetadata"]["HTTPHeaders"]["access-control-allow-origin"] == "*"
 
 
+def test_cors_headers_on_object_writes(hs5: Hs5Runner):
+    """Browser uploads (presigned PUT/multipart) and deletes need CORS headers on the actual response"""
+    s3_client = hs5.get_s3_client()
+    bucket = hs5.testbucketname()
+    origin = "https://app.example.com"
+
+    s3_client.put_bucket_cors(
+        Bucket=bucket,
+        CORSConfiguration={
+            "CORSRules": [
+                {
+                    "AllowedOrigins": [origin],
+                    "AllowedMethods": ["GET", "PUT", "POST", "DELETE", "HEAD"],
+                    "AllowedHeaders": ["*"],
+                    "ExposeHeaders": ["ETag", "x-amz-version-id"],
+                }
+            ]
+        },
+    )
+
+    def check_cors(resp: requests.Response):
+        assert resp.headers.get("Access-Control-Allow-Origin") == origin
+        assert (
+            resp.headers.get("Access-Control-Expose-Headers")
+            == "ETag, x-amz-version-id"
+        )
+        assert resp.headers.get("Vary") == "Origin"
+
+    data = b"browser upload"
+    url = s3_client.generate_presigned_url(
+        "put_object",
+        Params={"Bucket": bucket, "Key": "up.txt", "Metadata": {"file-id": "f1"}},
+    )
+    resp = requests.put(
+        url, data=data, headers={"Origin": origin, "x-amz-meta-file-id": "f1"}
+    )
+    assert resp.status_code == 200, resp.text
+    check_cors(resp)
+    obj = s3_client.get_object(Bucket=bucket, Key="up.txt")
+    assert obj["Body"].read() == data
+    assert obj["Metadata"] == {"file-id": "f1"}
+
+    # Origin not allowed by any rule: no CORS headers
+    resp = requests.put(
+        url,
+        data=data,
+        headers={"Origin": "https://other.example.com", "x-amz-meta-file-id": "f1"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert "Access-Control-Allow-Origin" not in resp.headers
+
+    # Multipart upload with presigned URLs
+    def add_origin_header(request, **kwargs):
+        request.headers["Origin"] = origin
+
+    s3_client.meta.events.register(
+        "before-sign.s3.CreateMultipartUpload", add_origin_header
+    )
+    s3_client.meta.events.register(
+        "before-sign.s3.CompleteMultipartUpload", add_origin_header
+    )
+    s3_client.meta.events.register(
+        "before-sign.s3.AbortMultipartUpload", add_origin_header
+    )
+    s3_client.meta.events.register("before-sign.s3.DeleteObjects", add_origin_header)
+
+    mp = s3_client.create_multipart_upload(Bucket=bucket, Key="mp.bin")
+    assert (
+        mp["ResponseMetadata"]["HTTPHeaders"]["access-control-allow-origin"] == origin
+    )
+    parts = []
+    for part_number, part_data in [(1, b"a" * (5 * 1024 * 1024)), (2, b"tail")]:
+        url = s3_client.generate_presigned_url(
+            "upload_part",
+            Params={
+                "Bucket": bucket,
+                "Key": "mp.bin",
+                "UploadId": mp["UploadId"],
+                "PartNumber": part_number,
+            },
+        )
+        resp = requests.put(url, data=part_data, headers={"Origin": origin})
+        assert resp.status_code == 200, resp.text
+        check_cors(resp)
+        parts.append({"PartNumber": part_number, "ETag": resp.headers["ETag"]})
+
+    res = s3_client.complete_multipart_upload(
+        Bucket=bucket,
+        Key="mp.bin",
+        UploadId=mp["UploadId"],
+        MultipartUpload={"Parts": parts},
+    )
+    assert (
+        res["ResponseMetadata"]["HTTPHeaders"]["access-control-allow-origin"] == origin
+    )
+    assert (
+        s3_client.head_object(Bucket=bucket, Key="mp.bin")["ContentLength"]
+        == 5 * 1024 * 1024 + 4
+    )
+
+    mp = s3_client.create_multipart_upload(Bucket=bucket, Key="abort.bin")
+    res = s3_client.abort_multipart_upload(
+        Bucket=bucket, Key="abort.bin", UploadId=mp["UploadId"]
+    )
+    assert (
+        res["ResponseMetadata"]["HTTPHeaders"]["access-control-allow-origin"] == origin
+    )
+
+    url = s3_client.generate_presigned_url(
+        "delete_object", Params={"Bucket": bucket, "Key": "up.txt"}
+    )
+    resp = requests.delete(url, headers={"Origin": origin})
+    assert resp.status_code == 204, resp.text
+    check_cors(resp)
+
+    res = s3_client.delete_objects(
+        Bucket=bucket, Delete={"Objects": [{"Key": "mp.bin"}]}
+    )
+    assert (
+        res["ResponseMetadata"]["HTTPHeaders"]["access-control-allow-origin"] == origin
+    )
+    assert "Contents" not in s3_client.list_objects_v2(Bucket=bucket)
+
+
+def test_cors_post_form_upload(hs5: Hs5Runner):
+    """Browser form uploads read the response (and errors) via fetch/XHR, so they need CORS headers"""
+    s3_client = hs5.get_s3_client()
+    bucket = hs5.testbucketname()
+    origin = "https://app.example.com"
+
+    s3_client.put_bucket_cors(
+        Bucket=bucket,
+        CORSConfiguration={
+            "CORSRules": [
+                {
+                    "AllowedOrigins": [origin],
+                    "AllowedMethods": ["POST"],
+                    "ExposeHeaders": ["ETag"],
+                }
+            ]
+        },
+    )
+
+    post = s3_client.generate_presigned_post(
+        Bucket=bucket,
+        Key="uploads/${filename}",
+        Conditions=[["content-length-range", 0, 4096]],
+        ExpiresIn=3600,
+    )
+
+    def post_upload(key: str, data: bytes) -> requests.Response:
+        form = dict(post["fields"])
+        form["key"] = key
+        return requests.post(
+            post["url"],
+            data=form,
+            files={"file": ("file.bin", data, "application/octet-stream")},
+            headers={"Origin": origin},
+        )
+
+    resp = post_upload("uploads/file.bin", b"data")
+    assert resp.status_code == 204, resp.text
+    assert resp.headers.get("Access-Control-Allow-Origin") == origin
+    assert resp.headers.get("Access-Control-Expose-Headers") == "ETag"
+    assert resp.headers.get("Vary") == "Origin"
+
+    # Policy check failure
+    resp = post_upload("other/file.bin", b"data")
+    assert resp.status_code == 403, resp.text
+    assert resp.headers.get("Access-Control-Allow-Origin") == origin
+
+    # Failure while receiving the file
+    resp = post_upload("uploads/big.bin", os.urandom(5000))
+    assert resp.status_code == 400, resp.text
+    assert "EntityTooLarge" in resp.text
+    assert resp.headers.get("Access-Control-Allow-Origin") == origin
+
+
+def test_cors_get_object_attributes(hs5: Hs5Runner):
+    """Access-Control-Allow-Origin must be sent only once"""
+    s3_client = hs5.get_s3_client()
+    bucket = hs5.testbucketname()
+    origin = "https://app.example.com"
+
+    s3_client.put_object(Bucket=bucket, Key="obj.txt", Body=b"data")
+    s3_client.put_bucket_cors(
+        Bucket=bucket,
+        CORSConfiguration={
+            "CORSRules": [{"AllowedOrigins": [origin], "AllowedMethods": ["GET"]}]
+        },
+    )
+
+    def add_origin_header(request, **kwargs):
+        request.headers["Origin"] = origin
+
+    s3_client.meta.events.register(
+        "before-sign.s3.GetObjectAttributes", add_origin_header
+    )
+    res = s3_client.get_object_attributes(
+        Bucket=bucket, Key="obj.txt", ObjectAttributes=["ObjectSize"]
+    )
+    assert res["ObjectSize"] == 4
+    assert (
+        res["ResponseMetadata"]["HTTPHeaders"]["access-control-allow-origin"] == origin
+    )
+
+
+def test_cors_actual_request_rule_matching(hs5: Hs5Runner):
+    s3_client = hs5.get_s3_client()
+    bucket = hs5.testbucketname()
+    origin = "https://app.example.com"
+
+    s3_client.put_object(Bucket=bucket, Key="obj.txt", Body=b"data")
+    s3_client.put_bucket_cors(
+        Bucket=bucket,
+        CORSConfiguration={
+            "CORSRules": [
+                {
+                    "AllowedOrigins": [origin],
+                    "AllowedMethods": ["GET"],
+                    "ExposeHeaders": ["ETag", "Content-Length"],
+                },
+                {
+                    "AllowedOrigins": ["*"],
+                    "AllowedMethods": ["PUT"],
+                    "ExposeHeaders": ["x-amz-version-id"],
+                },
+                {"AllowedOrigins": [origin], "AllowedMethods": ["DELETE"]},
+            ]
+        },
+    )
+
+    def presigned(method: str, key: str = "obj.txt") -> str:
+        return s3_client.generate_presigned_url(
+            method, Params={"Bucket": bucket, "Key": key}
+        )
+
+    # First rule
+    resp = requests.get(presigned("get_object"), headers={"Origin": origin})
+    assert resp.status_code == 200, resp.text
+    assert resp.headers.get("Access-Control-Allow-Origin") == origin
+    assert resp.headers.get("Access-Control-Expose-Headers") == "ETag, Content-Length"
+    assert resp.headers.get("Vary") == "Origin"
+    assert "Access-Control-Allow-Methods" not in resp.headers
+
+    # Second rule matches PUT: "*" without Vary
+    resp = requests.put(
+        presigned("put_object", "new.txt"), data=b"new", headers={"Origin": origin}
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.headers.get("Access-Control-Allow-Origin") == "*"
+    assert resp.headers.get("Access-Control-Expose-Headers") == "x-amz-version-id"
+    assert "Vary" not in resp.headers
+
+    # GET from other origin: first rule does not match the origin, second not the method
+    resp = requests.get(
+        presigned("get_object"), headers={"Origin": "https://other.example.com"}
+    )
+    assert resp.status_code == 200, resp.text
+    assert "Access-Control-Allow-Origin" not in resp.headers
+    assert "Access-Control-Expose-Headers" not in resp.headers
+
+    # HEAD is not allowed by any rule
+    resp = requests.head(presigned("head_object"), headers={"Origin": origin})
+    assert resp.status_code == 200
+    assert "Access-Control-Allow-Origin" not in resp.headers
+
+    # Error response (sent asynchronously) has CORS headers as well
+    resp = requests.get(
+        presigned("get_object", "missing.txt"), headers={"Origin": origin}
+    )
+    assert resp.status_code == 404
+    assert resp.headers.get("Access-Control-Allow-Origin") == origin
+
+    # Third rule: no expose headers
+    resp = requests.delete(
+        presigned("delete_object", "new.txt"), headers={"Origin": origin}
+    )
+    assert resp.status_code == 204, resp.text
+    assert resp.headers.get("Access-Control-Allow-Origin") == origin
+    assert "Access-Control-Expose-Headers" not in resp.headers
+
+    # Without Origin header no CORS headers
+    resp = requests.get(presigned("get_object"))
+    assert resp.status_code == 200, resp.text
+    assert "Access-Control-Allow-Origin" not in resp.headers
+
+
 @pytest.mark.parametrize("delimiter", [None, "/"])
 def test_list_start_after_before_prefix(hs5: Hs5Runner, delimiter: Optional[str]):
     """StartAfter/Marker sorting before Prefix must not end the listing early"""
