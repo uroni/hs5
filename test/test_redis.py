@@ -1724,7 +1724,7 @@ def test_redis_delayed_commit(tmpdir: Path, testrun_uid: str):
         assert r.hgetall("uhash") == {b"f": b"v"}
         assert sorted(r.keys("u*")) == [b"uhash", b"ulist", b"uncommitted"]
 
-        # Crash: Redis modifications after the last commit are lost
+        # Crash: Redis modifications after the last commit are lost (with WAL they may be recovered by WAL replay)
         runner.restart()
         r = runner.get_redis_client()
         s3 = runner.get_s3_client()
@@ -1733,9 +1733,12 @@ def test_redis_delayed_commit(tmpdir: Path, testrun_uid: str):
             s3.get_object(Bucket=runner.redis_bucket(), Key="s3obj")["Body"].read()
             == b"s3"
         )
-        assert r.get("uncommitted") is None
-        assert r.lrange("ulist", 0, -1) == []
-        assert r.hgetall("uhash") == {}
+        if os.environ.get("ENABLE_WAL") != "1":
+            assert r.get("uncommitted") is None
+            assert r.lrange("ulist", 0, -1) == []
+            assert r.hgetall("uhash") == {}
+        else:
+            r.delete("uncommitted", "ulist", "uhash")
 
         # A clean shutdown (not the fast stop, which exits without committing) commits them
         assert r.set("uncommitted", b"c")
