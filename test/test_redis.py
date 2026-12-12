@@ -1692,3 +1692,57 @@ def test_redis_large_collections(tmpdir: Path, testrun_uid: str):
         assert r.keys("*") == []
     finally:
         runner.stop(cleanup=True, kill=False)
+
+
+def test_redis_delayed_commit(tmpdir: Path, testrun_uid: str):
+    if Hs5Runner.manual_commit or os.environ.get("MANUAL_COMMIT") == "1":
+        pytest.skip("Everything is committed manually")
+
+    loc = Path(tmpdir) / uuid.uuid4().hex
+    loc.mkdir()
+    runner = Hs5Runner(
+        loc,
+        data_file_size_limit_mb=100,
+        testrun_uid=testrun_uid,
+        with_redis=True,
+        extra_args=["--redis_delayed_commit", "--commit_after_ms", "600000"],
+    )
+    try:
+        r = runner.get_redis_client()
+        s3 = runner.get_s3_client()
+
+        assert r.set("committed", b"a")
+        # S3 modifications are committed immediately (with the Redis modifications before them)
+        s3.put_object(Bucket=runner.redis_bucket(), Key="s3obj", Body=b"s3")
+
+        assert r.set("uncommitted", b"b")
+        r.rpush("ulist", b"x", b"y")
+        r.hset("uhash", mapping={"f": "v"})
+        # Read after write without commit
+        assert r.get("uncommitted") == b"b"
+        assert r.lrange("ulist", 0, -1) == [b"x", b"y"]
+        assert r.hgetall("uhash") == {b"f": b"v"}
+        assert sorted(r.keys("u*")) == [b"uhash", b"ulist", b"uncommitted"]
+
+        # Crash: Redis modifications after the last commit are lost
+        runner.restart()
+        r = runner.get_redis_client()
+        s3 = runner.get_s3_client()
+        assert r.get("committed") == b"a"
+        assert s3.get_object(Bucket=runner.redis_bucket(), Key="s3obj")["Body"].read() == b"s3"
+        assert r.get("uncommitted") is None
+        assert r.lrange("ulist", 0, -1) == []
+        assert r.hgetall("uhash") == {}
+
+        # A clean shutdown (not the fast stop, which exits without committing) commits them
+        assert r.set("uncommitted", b"c")
+        r.rpush("ulist", b"z")
+        runner.stop_server(False)
+        assert runner._process.wait() == 0
+        runner.start()
+        runner._login_admin()
+        r = runner.get_redis_client()
+        assert r.get("uncommitted") == b"c"
+        assert r.lrange("ulist", 0, -1) == [b"z"]
+    finally:
+        runner.stop(cleanup=True, kill=False)

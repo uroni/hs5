@@ -176,6 +176,15 @@ ConfigResult readConfigFile(const std::string& fn)
             }
             continue;
         }
+        if (key == "REDIS_DELAYED_COMMIT")
+        {
+            if (parseConfigBool(val))
+            {
+                res.args.push_back("--redis_delayed_commit");
+                res.setArgs.insert("--redis_delayed_commit");
+            }
+            continue;
+        }
         if (key == "LOGLEVEL")
         {
             res.setArgs.insert("--logging");
@@ -348,6 +357,9 @@ int actionRun(std::vector<std::string> args)
 
     TCLAP::SwitchArg manualCommitArg("", "manual-commit",
                                      "Manual commit mode (default false)", cmd);
+
+    TCLAP::SwitchArg redisDelayedCommitArg("", "redis-delayed-commit",
+                                          "Commit modifications via Redis after commit-after-ms, S3 modifications immediately (default false)", cmd);
 
     TCLAP::ValueArg<int64_t> commitAfterMsArg("", "commit-after-ms",
                                               "If manual commit mode is enabled, commit after this time (default 30000ms)",
@@ -567,6 +579,15 @@ int actionRun(std::vector<std::string> args)
         else if (auto manualCommitEnv = getenv("HS5_MANUAL_COMMIT");
                  manualCommitEnv && parseConfigBool(manualCommitEnv))
             realArgs.push_back("--manual_commit");
+    }
+
+    if (!alreadySetArgs.contains("--redis_delayed_commit"))
+    {
+        if (redisDelayedCommitArg.getValue())
+            realArgs.push_back("--redis_delayed_commit");
+        else if (auto redisDelayedCommitEnv = getenv("HS5_REDIS_DELAYED_COMMIT");
+                 redisDelayedCommitEnv && parseConfigBool(redisDelayedCommitEnv))
+            realArgs.push_back("--redis_delayed_commit");
     }
 
     if (!alreadySetArgs.contains("--commit_after_ms"))

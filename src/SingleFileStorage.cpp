@@ -484,7 +484,7 @@ SingleFileStorage::SingleFileStorage(SFSOptions options)
       stop_data_file_copy(false), references(0), db_env(nullptr), freespace_cache_path(options.freespace_cache_path), cache_db_env(nullptr), regen_freespace_cache(false),
       sync_freespace_cache(true), mdb_curr_sync(false), data_file_size_limit(options.data_file_size_limit_mb * 1024 * 1024), alloc_chunk_size(options.alloc_chunk_size),
       alloc_use_free_space_percent(options.alloc_use_free_space_percent),
-      runtime_id(options.runtime_id), manual_commit(options.manual_commit),
+      runtime_id(options.runtime_id), manual_commit(options.manual_commit), auto_manual_commit(options.manual_commit && options.auto_manual_commit),
       stop_on_error(options.stop_on_error), punch_holes(options.punch_holes), no_sync(options.no_sync),
       data_file_chunk_size(options.data_file_chunk_size), key_compare_func(options.key_compare_func), common_prefix_func(options.common_prefix_func),
       common_prefix_hash_func(options.common_prefix_hash_func), decode_key_func(options.decode_key_func), on_delete_callback(options.on_delete_callback), modify_data_callback(options.modify_data_callback), modify_metadata_callback(options.modify_metadata_callback),

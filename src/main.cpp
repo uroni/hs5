@@ -82,9 +82,11 @@ DEFINE_bool(run_duckdb, false, "Run DuckDB UI");
 DEFINE_int32(duckdb_port, 4213, "Port to listen on with DuckDB UI protocol");
 DEFINE_bool(enable_core_dumps, false, "Enable core dumps on crashes");
 DECLARE_bool(test_db_no_sync);
+DECLARE_int64(commit_after_ms);
 DEFINE_int32(max_put_buffer_size, 1 * 1024 * 1024, "Max read buffer size for HTTP sessions (for PUT)");
 DEFINE_int32(redis_port, -1, "Port to listen on with Redis protocol (-1 if disabled)");
 DEFINE_string(redis_bucket, "redis", "Bucket storing the Redis keys (created with versioning enabled if it does not exist)");
+DEFINE_bool(redis_delayed_commit, false, "Commit modifications via Redis after commit_after_ms (like manual commit) while S3 modifications are committed immediately");
 DEFINE_int32(amqp_port, -1, "Port to listen on with AMQP 0-9-1 (-1 if disabled)");
 DEFINE_string(post_s3_changes_to_amqp_queues, "", "Comma-separated list of AMQP queues (in vhost /, declared if they do not exist) to post S3 changes (S3 event notifications) to");
 DEFINE_string(amqp_bucket, "amqp", "Bucket storing the AMQP queues and messages (created with versioning enabled if it does not exist)");
@@ -288,6 +290,12 @@ int realMain(int argc, char* argv[])
     if (FLAGS_server_url.empty())
         FLAGS_server_url = fmt::format("http://{}:{}", FLAGS_ip, FLAGS_http_port);
 
+    if (FLAGS_redis_delayed_commit && FLAGS_redis_port != -1 && !FLAGS_manual_commit && FLAGS_commit_after_ms <= 0)
+    {
+        XLOGF(ERR, "redis_delayed_commit requires commit_after_ms > 0 (there is no manual commit for Redis)");
+        return 1;
+    }
+
     SingleFileStorage::SFSOptions sfsoptions;
     sfsoptions.data_path = FLAGS_data_path;
     sfsoptions.db_path = FLAGS_index_path;
@@ -297,7 +305,8 @@ int realMain(int argc, char* argv[])
     std::vector<unsigned char> runtime_id(32);
     folly::Random::secureRandom(runtime_id.data(), runtime_id.size());
     sfsoptions.runtime_id = folly::hexlify<std::string>(folly::ByteRange(runtime_id.data(), runtime_id.size()));
-    sfsoptions.manual_commit = FLAGS_manual_commit;
+    sfsoptions.manual_commit = FLAGS_manual_commit || (FLAGS_redis_delayed_commit && FLAGS_redis_port != -1);
+    sfsoptions.auto_manual_commit = FLAGS_manual_commit;
     sfsoptions.stop_on_error = FLAGS_stop_on_error;
     sfsoptions.punch_holes = FLAGS_punch_holes;
     sfsoptions.key_compare_func = mdb_cmp_s3key;
@@ -360,6 +369,7 @@ int realMain(int argc, char* argv[])
     if (FLAGS_redis_port != -1)
     {
         redisStore = std::make_unique<KeyStore>(sfs, FLAGS_redis_bucket);
+        redisStore->setManualCommit(FLAGS_redis_delayed_commit);
         redisStore->start();
         redisServer = std::make_unique<RedisServer>(*redisStore);
         // Same number of IO threads as the HTTP server
@@ -408,7 +418,7 @@ int realMain(int argc, char* argv[])
         XLOGF(INFO, "Listening on {}", ip.address.describe());
     }
 
-    XLOGF(INFO, "Config: Punch holes: {}, Stop on error: {}, Manual commit: {}", FLAGS_punch_holes, FLAGS_stop_on_error, FLAGS_manual_commit);
+    XLOGF(INFO, "Config: Punch holes: {}, Stop on error: {}, Manual commit: {}, Redis delayed commit: {}", FLAGS_punch_holes, FLAGS_stop_on_error, FLAGS_manual_commit, FLAGS_redis_delayed_commit);
 
     std::thread t([&]()
                   {

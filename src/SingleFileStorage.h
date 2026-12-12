@@ -234,7 +234,12 @@ public:
         // Use >1 to disable
         float alloc_use_free_space_percent = 0.1;
         std::string runtime_id;
+        // Modifications may be committed manually/delayed instead of after each modification (listings then
+        // include uncommitted modifications). True if auto_manual_commit is set or some modifications are committed
+        // manually (e.g. Redis with redis_delayed_commit)
         bool manual_commit = false;
+        // All modifications are committed manually/delayed (requires manual_commit)
+        bool auto_manual_commit = false;
         bool stop_on_error = false;
         bool punch_holes = true;
         int64_t data_file_chunk_size = 10LL * 1024 * 1024 * 1024 * 1024;
@@ -518,9 +523,16 @@ public:
         return runtime_id;
     }
 
+    // Some modifications may be committed manually/delayed (see SFSOptions::manual_commit)
     bool get_manual_commit()
     {
         return manual_commit;
+    }
+
+    // All modifications are committed manually/delayed (see SFSOptions::auto_manual_commit)
+    bool get_auto_manual_commit()
+    {
+        return auto_manual_commit;
     }
 
     // Listings (list_iter_start) include modifications which are not committed yet (with WAL or manual commit)
@@ -1051,6 +1063,7 @@ private:
 
     std::string runtime_id;
     bool manual_commit;
+    bool auto_manual_commit;
     bool stop_on_error;
     bool punch_holes;
     bool no_sync;

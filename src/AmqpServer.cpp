@@ -1774,7 +1774,7 @@ private:
         server.taskStarted();
         folly::getGlobalCPUExecutor()->add([self = shared_from_this()]()
                                            {
-                                               const bool ok = self->server.store.commit();
+                                               const bool ok = self->server.store.commitDurable();
                                                self->runTask([self, ok]()
                                                              {
                                                                  self->assertSerial();
@@ -2518,7 +2518,7 @@ private:
                         if (!settle(ch, st.tag, st.multiple, st.reject, st.requeue))
                             return fail(Error{ preconditionFailed, fmt::format("PRECONDITION_FAILED - unknown delivery tag {}", st.tag) });
                     }
-                    if (!server.store.commit())
+                    if (!server.store.commitDurable())
                         return fail(Error{ internalError, "INTERNAL_ERROR - storage commit failed" });
                     reply(txCommitOk);
                     for (const auto& queue : dispatchQueues)
@@ -3033,7 +3033,7 @@ bool AmqpServer::storeDefinition(const std::string& key, const std::string& valu
         XLOGF(ERR, "Error storing AMQP definition {}: {}", key, rc);
         return false;
     }
-    return store.commit();
+    return store.commitDurable();
 }
 
 bool AmqpServer::deleteDefinition(const std::string& key)
@@ -3045,7 +3045,7 @@ bool AmqpServer::deleteDefinition(const std::string& key)
         XLOGF(ERR, "Error deleting AMQP definition {}: {}", key, rc);
         return false;
     }
-    return store.commit();
+    return store.commitDurable();
 }
 
 bool AmqpServer::loadDefinitions()
@@ -3229,7 +3229,7 @@ bool AmqpServer::loadDefinitions()
         store.deleteKey(bucketId, key, existed);
     }
     if (!staleKeys.empty())
-        store.commit();
+        store.commitDurable();
 
     XLOGF(INFO, "Loaded {} AMQP exchanges, {} durable queues", exchanges.size(), queues.size());
     return true;
@@ -4025,7 +4025,7 @@ void AmqpServer::requestCommit()
                                            commitScheduled = false;
                                            // Includes the lazy changes
                                            lazyCommitPending = false;
-                                           if (!store.commit())
+                                           if (!store.commitDurable())
                                                XLOGF(WARN, "AMQP background commit failed");
                                            taskFinished(); });
 }
@@ -4352,7 +4352,7 @@ void AmqpServer::stop()
     }
     conns.clear();
 
-    store.commit();
+    store.commitDurable();
 
     ioPool->stop();
     ioPool->join();

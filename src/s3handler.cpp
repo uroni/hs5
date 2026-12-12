@@ -5667,9 +5667,11 @@ void S3Handler::finalizeMultipartUpload()
                    });
 }
 
-bool S3Handler::commitStorage(SingleFileStorage& sfs, const bool wait)
+bool S3Handler::commitStorage(SingleFileStorage& sfs, const bool wait, const bool manualCommit)
 {
-    if (sfs.get_manual_commit() && FLAGS_commit_after_ms > 0)
+    // On shutdown (wait), delayed commits may have been started if any modification is committed manually
+    const bool isManualCommit = wait ? sfs.get_manual_commit() : (sfs.get_auto_manual_commit() || manualCommit);
+    if (isManualCommit && FLAGS_commit_after_ms > 0)
     {
         static std::mutex mutex;
         static std::condition_variable commitAfterCond;
@@ -5734,7 +5736,7 @@ bool S3Handler::commitStorage(SingleFileStorage& sfs, const bool wait)
                 --commitAfterRunning; });
         }
     }
-    else if (!sfs.get_manual_commit() || wait)
+    else if (!isManualCommit || wait)
     {
         // Without manual commit, or committing on shutdown with manual commit without delayed commits
         const bool b = sfs.commit(false, -1, FLAGS_pre_sync_commit);

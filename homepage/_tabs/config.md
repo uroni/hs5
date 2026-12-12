@@ -53,7 +53,7 @@ LOGLEVEL=info
 | `INIT_ROOT_PASSWORD` | string | auto-generated if unset | Initial root password on first startup. |
 | `INIT_CREATE_BUCKET` | string | empty | Comma-separated list of buckets to create on the first start (when the root user is created). Startup fails if a name is not a valid bucket name. |
 | `MANUAL_COMMIT` | boolean | `false` | Enable manual commit mode. Accepted true values: `true`, `yes`, `on`, `1`. |
-| `COMMIT_AFTER_MS` | integer (ms) | `30000` | In manual commit mode, automatically commit after this delay. Use `0` to disable auto-commit. |
+| `COMMIT_AFTER_MS` | integer (ms) | `30000` | In manual commit mode (or for Redis with `REDIS_DELAYED_COMMIT`), automatically commit after this delay. Use `0` to disable auto-commit. |
 | <code class="language-plaintext highlighter-rouge">COMMIT_<wbr>MAX_<wbr>DEFER_<wbr>MS</code> | integer (ms) | `10` | Requested commits are deferred while modifications are queued, so they are committed together. This is the maximum deferral under continuous load. Low values (below about 10 ms) cause more commits and lower throughput with concurrent writers. |
 | `WORKER_THREADS` | integer | `2 x CPU cores` | Number of global worker threads. |
 | `HTTP_WORKER_THREADS` | integer | CPU core count | Number of HTTP worker threads. |
@@ -71,6 +71,7 @@ LOGLEVEL=info
 | `WAL_ITEMS` | integer | `10000` | WAL item count threshold before reset/rollover. |
 | <code class="language-plaintext highlighter-rouge">WAL_<wbr>COMMIT_<wbr>SYNC</code> | boolean | `true` | Sync the WAL file on each commit. With `false`, commits only wait until the WAL is written to the OS: they survive a crash of HS5, but recent commits can be lost on an OS crash or power loss. The index stays consistent, as full index commits are still synced. Only has an effect with `WAL_MODE` enabled. |
 | `REDIS_PORT` | integer | `-1` | Port for the Redis protocol (RESP2/RESP3) server, bound to `SERVER_IP`. `-1` disables it. Clients authenticate with `AUTH <access key> <secret key>`; access is checked against the S3 permissions of `REDIS_BUCKET`. |
+| <code class="language-plaintext highlighter-rouge">REDIS_<wbr>DELAYED_<wbr>COMMIT</code> | boolean | `false` | Delayed commit for modifications via Redis: they are committed after `COMMIT_AFTER_MS` (has to be greater than `0` unless `MANUAL_COMMIT` is enabled, else startup fails), while S3 modifications are still committed before returning. Putting the manual commit object commits them immediately. Modifications of the AMQP server are committed immediately even if it shares `REDIS_BUCKET`. |
 | `REDIS_BUCKET` | string | `redis` | Bucket storing the Redis keys as objects. Created with versioning enabled if it does not exist. Versioning has to be enabled, as list elements are object versions. |
 | <code class="language-plaintext highlighter-rouge">REDIS_<wbr>MAX_<wbr>VALUE_<wbr>SIZE</code> | integer (bytes) | `536870912` | Maximum size of values written or read via the Redis protocol. Larger objects can only be accessed via S3. |
 | <code class="language-plaintext highlighter-rouge">REDIS_<wbr>SCRIPT_<wbr>TIMEOUT_<wbr>MS</code> | integer (ms) | `5000` | Lua scripts (`EVAL`/`EVALSHA`) running longer than this are aborted. |

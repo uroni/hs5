@@ -224,8 +224,19 @@ public:
     PopStatus popElement(const int64_t bucketId, const std::string& key, const bool left, ReadRes& value, std::string& err);
     // Number of list elements of key (counted by the storage engine)
     int64_t listLength(const int64_t bucketId, const std::string& key, int& err);
-    // Commits (deferred in a transaction/script)
+    // Commits (deferred in a transaction/script). With manual commit (setManualCommit), the commit is delayed by
+    // commit_after_ms
     bool commit();
+    // Commits immediately, ignoring setManualCommit (e.g. for AMQP publish confirms with a shared store). Not
+    // deferred in a transaction/script. With global manual commit (SFSOptions::auto_manual_commit) the commit is
+    // still delayed by commit_after_ms, or left to the manual commit if commit_after_ms <= 0
+    bool commitDurable();
+    // Handle commits like with manual commit (delayed by commit_after_ms), even if the storage does not use manual
+    // commit. Set before start
+    void setManualCommit(const bool b)
+    {
+        manualCommit = b;
+    }
     // Commits pending modifications of the current transaction/script, so listings see them
     void syncListing();
 
@@ -290,6 +301,7 @@ public:
 
     SingleFileStorage& sfs;
     const std::string bucketName;
+    bool manualCommit = false;
 
     // Serializes modifications of a key (striped by key hash). Commands reading/modifying multiple keys atomically
     // lock all their keys (shared for reading)

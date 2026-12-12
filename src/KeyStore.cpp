@@ -521,6 +521,11 @@ bool KeyStore::commit()
         currentTx->needCommit = true;
         return true;
     }
+    return S3Handler::commitStorage(sfs, false, manualCommit);
+}
+
+bool KeyStore::commitDurable()
+{
     return S3Handler::commitStorage(sfs);
 }
 
