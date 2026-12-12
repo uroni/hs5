@@ -90,6 +90,8 @@ def test_random_interrupt(tmp_path: Path, hs5: Hs5Runner):
         rnd_action = random.choice(["upload", "upload", "delete", "reset"])
 
         if rnd_action == "reset":
+            # restart() kills the server
+            hs5.commit_storage(s3_client)
             hs5.restart()
         if rnd_action == "upload":
             result = upload_file(hs5, tmp_path, s3_client)
