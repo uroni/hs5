@@ -241,6 +241,16 @@ jobs:
           report-title: Test Report (WAL metadata and all data)
           custom-arguments: -p no:sugar -p no:threadexception --benchmark-skip test --timeout=300 -n auto
 
+      - name: Run tests with manual commit
+        uses: pavelzw/pytest-action@v2
+        if: matrix.variant == 'debug' && !cancelled()
+        env:
+          MANUAL_COMMIT: "1"
+        with:
+          emoji: false
+          report-title: Test Report (manual commit)
+          custom-arguments: -p no:sugar -p no:threadexception --benchmark-skip test --timeout=300 -n auto
+
       - uses: pavelzw/pytest-action@v2
         if: startsWith(matrix.variant, 'asan')
         env:
