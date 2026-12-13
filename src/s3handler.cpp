@@ -5170,106 +5170,113 @@ void S3Handler::putObject(proxygen::HTTPMessage& headers, std::optional<CopySour
     }
 
     auto evb = folly::EventBaseManager::get()->getEventBase();
-    runInCpuThread(self,
-                   [evb, copyObjectInfo = std::move(copyObjectInfo)](const std::shared_ptr<S3Handler>& self) RELEASE(self->requestOwner)
-                   {
-                       if (!self->evpMdCtx.init(evpMd5))
-                       {
-                           XLOGF(ERR, "Failed to initialize md5 context");
-                           self->sendError(evb, self, 500, "Internal error", S3ErrorCode::InternalError, "Could not initialize md5");
-                           return;
-                       }
+    auto prepareFunc = [evb, copyObjectInfo = std::move(copyObjectInfo)](const std::shared_ptr<S3Handler>& self) RELEASE(self->requestOwner)
+    {
+        if (!self->evpMdCtx.init(evpMd5))
+        {
+            XLOGF(ERR, "Failed to initialize md5 context");
+            self->sendError(evb, self, 500, "Internal error", S3ErrorCode::InternalError, "Could not initialize md5");
+            return;
+        }
 
-                       if (self->keyInfo.withVersioning())
-                           self->keyInfo.version = self->sfs().get_next_version();
+        if (self->keyInfo.withVersioning())
+            self->keyInfo.version = self->sfs().get_next_version();
 
-                       if (self->keyInfo.key.size() > 1024)
-                       {
-                           XLOGF(WARN, "Key too long. Size {}", self->keyInfo.key.size());
-                           self->sendError(evb, self, 400, "Bad Request", S3ErrorCode::KeyTooLongError, "Your key is too long");
-                           return;
-                       }
+        if (self->keyInfo.key.size() > 1024)
+        {
+            XLOGF(WARN, "Key too long. Size {}", self->keyInfo.key.size());
+            self->sendError(evb, self, 400, "Bad Request", S3ErrorCode::KeyTooLongError, "Your key is too long");
+            return;
+        }
 
-                       if (FLAGS_check_conditional_headers_before_upload && self->matchInfo)
-                       {
-                           const auto rc = self->checkMatchInfo();
-                           if (rc != 0 && rc != ENOENT)
-                           {
-                               self->sendError(evb, self, 500, "Internal error", S3ErrorCode::InternalError, fmt::format("Error preparing reading. Errno {}", rc));
-                               return;
-                           }
+        if (FLAGS_check_conditional_headers_before_upload && self->matchInfo)
+        {
+            const auto rc = self->checkMatchInfo();
+            if (rc != 0 && rc != ENOENT)
+            {
+                self->sendError(evb, self, 500, "Internal error", S3ErrorCode::InternalError, fmt::format("Error preparing reading. Errno {}", rc));
+                return;
+            }
 
-                           if (!self->matchInfo->match)
-                           {
-                               {
-                                   if (self->matchInfo->isProtected)
-                                       self->sendError(evb, self, 403, "Forbidden", S3ErrorCode::AccessDenied, "Object is protected by object lock");
-                                   else if (self->matchInfo->notFound)
-                                       self->sendError(evb, self, 404, "Not Found", S3ErrorCode::NoSuchKey, "");
-                                   else
-                                       self->sendError(evb, self, 412, "Precondition Failed", S3ErrorCode::PreconditionFailed, "");
-                               }
-                               return;
-                           }
-                       }
+            if (!self->matchInfo->match)
+            {
+                {
+                    if (self->matchInfo->isProtected)
+                        self->sendError(evb, self, 403, "Forbidden", S3ErrorCode::AccessDenied, "Object is protected by object lock");
+                    else if (self->matchInfo->notFound)
+                        self->sendError(evb, self, 404, "Not Found", S3ErrorCode::NoSuchKey, "");
+                    else
+                        self->sendError(evb, self, 412, "Precondition Failed", S3ErrorCode::PreconditionFailed, "");
+                }
+                return;
+            }
+        }
 
-                       const auto fpath = make_key(self->keyInfo);
+        const auto fpath = make_key(self->keyInfo);
 
-                       if (copyObjectInfo)
-                       {
-                           self->copyObject(evb, self, fpath, *copyObjectInfo);
-                           return;
-                       }
+        if (copyObjectInfo)
+        {
+            self->copyObject(evb, self, fpath, *copyObjectInfo);
+            return;
+        }
 
-                       if (self->put_remaining > 5ULL * 1024 * 1024 * 1024)
-                       {
-                           XLOGF(WARN, "Object too large. Size {}", self->put_remaining.load());
-                           self->sendError(evb, self, 500, "Internal error", S3ErrorCode::InternalError, "Object too large");
-                           return;
-                       }
+        if (self->put_remaining > 5ULL * 1024 * 1024 * 1024)
+        {
+            XLOGF(WARN, "Object too large. Size {}", self->put_remaining.load());
+            self->sendError(evb, self, 500, "Internal error", S3ErrorCode::InternalError, "Object too large");
+            return;
+        }
 
-                       std::vector<SingleFileStorage::Ext> newExtents;
-                       const auto size = self->put_remaining.load();
-                       if (size > 0 && size <= FLAGS_inline_data_max)
-                       {
-                           // Collected in bodyData by onBodyCPU
-                           self->bodyData.reserve(static_cast<size_t>(size));
-                       }
-                       else
-                       {
-                           auto res = self->sfs().write_prepare(fpath, size);
-                           if (res.err != 0)
-                           {
-                               XLOGF(WARN, "Write object prepare failed for key {} err {}", self->keyInfo.key, res.err);
-                               self->sendError(evb, self, 500, "Internal error", S3ErrorCode::InternalError, fmt::format("Error preparing writing. Errno {}", res.err));
-                               return;
-                           }
-                           newExtents = std::move(res.extents);
-                       }
+        std::vector<SingleFileStorage::Ext> newExtents;
+        const auto size = self->put_remaining.load();
+        if (size > 0 && size <= FLAGS_inline_data_max)
+        {
+            // Collected in bodyData by onBodyCPU
+            self->bodyData.reserve(static_cast<size_t>(size));
+        }
+        else
+        {
+            auto res = self->sfs().write_prepare(fpath, size);
+            if (res.err != 0)
+            {
+                XLOGF(WARN, "Write object prepare failed for key {} err {}", self->keyInfo.key, res.err);
+                self->sendError(evb, self, 500, "Internal error", S3ErrorCode::InternalError, fmt::format("Error preparing writing. Errno {}", res.err));
+                return;
+            }
+            newExtents = std::move(res.extents);
+        }
 
-                       bool freeExtents = false;
-                       {
-                           std::lock_guard lock(self->extents_mutex);
-                           if (self->extentsState != ExtentsState::Aborted)
-                           {
-                               if (!newExtents.empty())
-                                   self->extents = std::move(newExtents);
+        bool freeExtents = false;
+        {
+            std::lock_guard lock(self->extents_mutex);
+            if (self->extentsState != ExtentsState::Aborted)
+            {
+                if (!newExtents.empty())
+                    self->extents = std::move(newExtents);
 
-                               self->extentsState = ExtentsState::Initialized;
-                               self->releaseRequestOwner();
-                               self->extents_cond.notify_all();
-                           }
-                           else
-                           {
-                               freeExtents = true;
-                               self->releaseRequestOwner();
-                           }
-                       }
+                self->extentsState = ExtentsState::Initialized;
+                self->releaseRequestOwner();
+                self->extents_cond.notify_all();
+            }
+            else
+            {
+                freeExtents = true;
+                self->releaseRequestOwner();
+            }
+        }
 
-                       // Request finished while preparing (e.g. onError)
-                       if (freeExtents && !newExtents.empty())
-                           self->sfs().free_extents(newExtents);
-                   });
+        // Request finished while preparing (e.g. onError)
+        if (freeExtents && !newExtents.empty())
+            self->sfs().free_extents(newExtents);
+    };
+
+    // Small objects (stored inline) do not block when preparing, so prepare them without
+    // switching threads
+    const auto size = put_remaining.load();
+    if (request_action == Action::PutObject && size > 0 && size <= FLAGS_inline_data_max && !matchInfo)
+        runInCurrentThread(self, std::move(prepareFunc));
+    else
+        runInCpuThread(self, std::move(prepareFunc));
 }
 
 void S3Handler::sendResponse(folly::EventBase* evb, const std::shared_ptr<S3Handler>& self, const uint16_t code, const std::string& message, std::string body)
