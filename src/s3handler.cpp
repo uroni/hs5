@@ -5111,12 +5111,23 @@ void S3Handler::putObject(proxygen::HTTPMessage& headers, std::optional<CopySour
                            return;
                        }
 
-                       auto res = self->sfs().write_prepare(fpath, self->put_remaining);
-                       if (res.err != 0)
+                       std::vector<SingleFileStorage::Ext> newExtents;
+                       const auto size = self->put_remaining.load();
+                       if (size > 0 && size <= FLAGS_inline_data_max)
                        {
-                           XLOGF(WARN, "Write object prepare failed for key {} err {}", self->keyInfo.key, res.err);
-                           self->sendError(evb, self, 500, "Internal error", S3ErrorCode::InternalError, fmt::format("Error preparing writing. Errno {}", res.err));
-                           return;
+                           // Collected in bodyData by onBodyCPU
+                           self->bodyData.reserve(static_cast<size_t>(size));
+                       }
+                       else
+                       {
+                           auto res = self->sfs().write_prepare(fpath, size);
+                           if (res.err != 0)
+                           {
+                               XLOGF(WARN, "Write object prepare failed for key {} err {}", self->keyInfo.key, res.err);
+                               self->sendError(evb, self, 500, "Internal error", S3ErrorCode::InternalError, fmt::format("Error preparing writing. Errno {}", res.err));
+                               return;
+                           }
+                           newExtents = std::move(res.extents);
                        }
 
                        bool freeExtents = false;
@@ -5124,8 +5135,8 @@ void S3Handler::putObject(proxygen::HTTPMessage& headers, std::optional<CopySour
                            std::lock_guard lock(self->extents_mutex);
                            if (self->extentsState != ExtentsState::Aborted)
                            {
-                               if (!res.extents.empty())
-                                   self->extents = std::move(res.extents);
+                               if (!newExtents.empty())
+                                   self->extents = std::move(newExtents);
 
                                self->extentsState = ExtentsState::Initialized;
                                self->releaseRequestOwner();
@@ -5139,8 +5150,8 @@ void S3Handler::putObject(proxygen::HTTPMessage& headers, std::optional<CopySour
                        }
 
                        // Request finished while preparing (e.g. onError)
-                       if (freeExtents && !res.extents.empty())
-                           self->sfs().free_extents(res.extents);
+                       if (freeExtents && !newExtents.empty())
+                           self->sfs().free_extents(newExtents);
                    });
 }
 
@@ -8744,6 +8755,33 @@ void S3Handler::onBodyCPU(folly::EventBase* evb, std::shared_ptr<S3Handler> self
         return;
     }
 
+    if (extents.empty() && requestAction() == Action::PutObject)
+    {
+        // Small object (stored inline, see putObject)
+        const auto bodyLen = body->computeChainDataLength();
+        if (offset != static_cast<int64_t>(bodyData.size()) ||
+            static_cast<int64_t>(bodyLen) > put_remaining.load(std::memory_order_relaxed))
+        {
+            XLOGF(WARN, "Unexpected body data for object {} at offset {} len {}", keyInfo.key, offset, bodyLen);
+            sendResponse(evb, self, 500, "Internal error", "Unexpected body data");
+            return;
+        }
+
+        for (const auto range : *body)
+        {
+            if (computeMd5())
+                EVP_DigestUpdate(evpMdCtx.ctx, range.data(), range.size());
+            if (payloadHash)
+                payloadHash->update(range.data(), range.size());
+            if (sdkChecksumHash)
+                sdkChecksumHash->update(range.data(), range.size());
+            bodyData.append(reinterpret_cast<const char*>(range.data()), range.size());
+        }
+
+        put_remaining.fetch_sub(static_cast<int64_t>(bodyLen), std::memory_order_release);
+        return;
+    }
+
     if (extents.empty())
     {
         XLOGF(INFO, "No extents for object {} for body size {}. Not writing", keyInfo.key, body->length());
@@ -8844,6 +8882,15 @@ void S3Handler::finalizePutObject(folly::EventBase* evb, std::shared_ptr<S3Handl
     // Called on the body thread (onBodyCPU) or after copyObject
     auto& extents = ownedExtents();
 
+    if ((requestAction() == Action::PutObject || requestAction() == Action::CopyObject) && extents.empty() && !bodyData.empty())
+    {
+        // Small object (see putObject, copyObject)
+        if (!objMetadata)
+            objMetadata = std::make_unique<ObjMetadata>();
+        objMetadata->inlineData = std::move(bodyData);
+        bodyData.clear();
+    }
+
     int64_t itype = metadata_object;
     if (objMetadata)
         itype |= objMetadata->flags();
@@ -8918,6 +8965,8 @@ void S3Handler::finalizePutObject(folly::EventBase* evb, std::shared_ptr<S3Handl
 
     if (!extents.empty())
         XLOGF(INFO, "Finalize object {} ext off {} len {} extents {}", keyInfo.key, extents[0].data_file_offset, extents[0].len, extents.size());
+    else if (objMetadata && objMetadata->inlineData)
+        XLOGF(INFO, "Finalize inline object {} len {}", keyInfo.key, objMetadata->inlineData->size());
     else
         XLOGF(INFO, "Finalize empty object {}", keyInfo.key);
 
@@ -8968,7 +9017,7 @@ void S3Handler::finalizePutObject(folly::EventBase* evb, std::shared_ptr<S3Handl
     std::optional<S3ChangeMessages> changeMessages;
     if (!addPart && s3ChangesAmqp.server != nullptr)
     {
-        int64_t objectSize = 0;
+        int64_t objectSize = objMetadata && objMetadata->inlineData ? static_cast<int64_t>(objMetadata->inlineData->size()) : 0;
         for (const auto& ext : extents)
             objectSize += ext.len;
         const auto action = requestAction();
@@ -10180,15 +10229,24 @@ void S3Handler::copyObject(folly::EventBase* evb, std::shared_ptr<S3Handler> sel
         return;
     }
 
-    const auto res = self->sfs().write_prepare(targetFn, sourceFileSize - writeStart);
-    if (res.err != 0)
+    const bool storeInline = requestAction() == Action::CopyObject && sourceFileSize > 0 && sourceFileSize <= FLAGS_inline_data_max;
+    if (storeInline)
     {
-        XLOGF(WARN, "Write object prepare failed for key {} err {}", keyInfo.key, res.err);
-        sendError(evb, self, 500, "Internal error", S3ErrorCode::InternalError, fmt::format("Error preparing writing. Errno {}", res.err));
-        return;
+        // Small object: copied into bodyData (no extents)
+        bodyData.reserve(static_cast<size_t>(sourceFileSize));
     }
+    else
+    {
+        const auto res = self->sfs().write_prepare(targetFn, sourceFileSize - writeStart);
+        if (res.err != 0)
+        {
+            XLOGF(WARN, "Write object prepare failed for key {} err {}", keyInfo.key, res.err);
+            sendError(evb, self, 500, "Internal error", S3ErrorCode::InternalError, fmt::format("Error preparing writing. Errno {}", res.err));
+            return;
+        }
 
-    extents = res.extents;
+        extents = res.extents;
+    }
     // Free extents
     beginPendingCleanup();
 
@@ -10218,6 +10276,13 @@ void S3Handler::copyObject(folly::EventBase* evb, std::shared_ptr<S3Handler> sel
 
         if (computeMd5())
             EVP_DigestUpdate(evpMdCtx.ctx, buf.data(), toRead);
+
+        if (storeInline)
+        {
+            bodyData.append(buf.data(), static_cast<size_t>(toRead));
+            readOffset += toRead;
+            continue;
+        }
 
         auto writeOffset = readOffset - writeStart;
         readOffset += toRead;
@@ -10265,7 +10330,7 @@ void S3Handler::copyObject(folly::EventBase* evb, std::shared_ptr<S3Handler> sel
             // Object lock settings are not copied from the source object, but taken from the request headers
             newObjMetadata->lockInfo = objMetadata ? objMetadata->lockInfo : std::nullopt;
             newObjMetadata->legalHold = objMetadata ? objMetadata->legalHold : false;
-            // The data is copied to the data file
+            // Data of the source (finalizePutObject sets the one of the copy)
             newObjMetadata->inlineData.reset();
             objMetadata = std::move(newObjMetadata);
         }

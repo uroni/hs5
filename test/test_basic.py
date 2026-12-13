@@ -7122,3 +7122,136 @@ def test_post_form_upload_unaligned_extent_end(hs5: Hs5Runner):
 
     s3_client.delete_object(Bucket=hs5.testbucketname(), Key="post.bin")
     hs5.wait_for_used(0)
+
+
+def test_put_inline(tmp_path: Path, testrun_uid: str):
+    """Small objects (up to inline_data_max) are stored inline in the metadata"""
+    inline_max = 100
+    loc = tmp_path / uuid4().hex
+    loc.mkdir()
+    runner = Hs5Runner(
+        loc,
+        data_file_size_limit_mb=100,
+        testrun_uid=testrun_uid,
+        extra_args=[f"--inline_data_max={inline_max}"],
+    )
+    try:
+        s3 = runner.get_s3_client()
+        bucket = runner.testbucketname()
+        vbucket = "inlineversioned"
+        s3.create_bucket(Bucket=vbucket)
+        s3.put_bucket_versioning(
+            Bucket=vbucket, VersioningConfiguration={"Status": "Enabled"}
+        )
+
+        def check(b: str, key: str, data: bytes, version_id: Optional[str] = None):
+            if version_id:
+                obj = s3.get_object(Bucket=b, Key=key, VersionId=version_id)
+                head = s3.head_object(Bucket=b, Key=key, VersionId=version_id)
+            else:
+                obj = s3.get_object(Bucket=b, Key=key)
+                head = s3.head_object(Bucket=b, Key=key)
+            assert obj["Body"].read() == data
+            assert obj["ContentLength"] == len(data)
+            assert obj["ETag"] == f'"{hashlib.md5(data).hexdigest()}"'
+            assert obj.get("ContentType") == "text/plain"
+            assert obj.get("Metadata") == {"m": "v"}
+            assert head["ContentLength"] == len(data)
+            if len(data) > 13:
+                if version_id:
+                    ranged = s3.get_object(
+                        Bucket=b, Key=key, VersionId=version_id, Range="bytes=3-12"
+                    )
+                else:
+                    ranged = s3.get_object(Bucket=b, Key=key, Range="bytes=3-12")
+                assert ranged["Body"].read() == data[3:13]
+
+        values = {
+            "one": b"x",
+            "max": os.urandom(inline_max),
+            "over": os.urandom(inline_max + 1),
+        }
+        for b in (bucket, vbucket):
+            for k, v in values.items():
+                s3.put_object(
+                    Bucket=b,
+                    Key=k,
+                    Body=v,
+                    ContentType="text/plain",
+                    Metadata={"m": "v"},
+                )
+                check(b, k, v)
+
+        listed = {
+            o.get("Key"): o.get("Size")
+            for o in s3.list_objects_v2(Bucket=bucket).get("Contents", [])
+        }
+        for k, v in values.items():
+            assert listed[k] == len(v)
+
+        # Content-MD5 and SDK checksums
+        data = os.urandom(50)
+        s3.put_object(
+            Bucket=bucket,
+            Key="md5",
+            Body=data,
+            ContentMD5=base64.b64encode(hashlib.md5(data).digest()).decode(),
+        )
+        assert s3.get_object(Bucket=bucket, Key="md5")["Body"].read() == data
+        with pytest.raises(ClientError) as exc_info:
+            s3.put_object(
+                Bucket=bucket,
+                Key="md5",
+                Body=data,
+                ContentMD5=base64.b64encode(hashlib.md5(b"other").digest()).decode(),
+            )
+        assert exc_info.value.response.get("Error", {}).get("Code") == "BadDigest"
+        assert s3.get_object(Bucket=bucket, Key="md5")["Body"].read() == data
+
+        s3.put_object(Bucket=bucket, Key="crc", Body=data, ChecksumAlgorithm="CRC32C")
+        obj = s3.get_object(Bucket=bucket, Key="crc", ChecksumMode="ENABLED")
+        assert obj["Body"].read() == data
+        assert obj.get("ChecksumCRC32C")
+
+        # Versions (inline and not) of one key
+        versions: list[tuple[str, bytes]] = []
+        for v in (b"a" * 10, os.urandom(inline_max + 10), b"b" * 20):
+            res = s3.put_object(
+                Bucket=vbucket,
+                Key="ver",
+                Body=v,
+                ContentType="text/plain",
+                Metadata={"m": "v"},
+            )
+            versions.append((res.get("VersionId", ""), v))
+        for vid, v in versions:
+            check(vbucket, "ver", v, vid)
+
+        # Copies: small ones are stored inline, metadata copied or replaced
+        for k, v in values.items():
+            s3.copy_object(
+                Bucket=bucket, Key=f"copy-{k}", CopySource={"Bucket": bucket, "Key": k}
+            )
+            check(bucket, f"copy-{k}", v)
+        s3.copy_object(
+            Bucket=bucket,
+            Key="copy-replace",
+            CopySource={"Bucket": bucket, "Key": "max"},
+            MetadataDirective="REPLACE",
+            ContentType="text/plain",
+            Metadata={"m": "v"},
+        )
+        check(bucket, "copy-replace", values["max"])
+
+        runner.commit_storage(s3)
+        runner.restart()
+        s3 = runner.get_s3_client()
+        for b in (bucket, vbucket):
+            for k, v in values.items():
+                check(b, k, v)
+        for vid, v in versions:
+            check(vbucket, "ver", v, vid)
+        for k, v in values.items():
+            check(bucket, f"copy-{k}", v)
+    finally:
+        runner.stop(cleanup=True, kill=False)

@@ -768,6 +768,8 @@ private:
     bool finished_ GUARDED_BY(httpThread) = false;
     std::atomic<int64_t> put_remaining = -1;
     ExpatXmlParser xmlBody GUARDED_BY(httpThread);
+    // CreateBucket: request body. PutObjectPart/UploadPartCopy: key of the part. PutObject/CopyObject of a small object
+    // (see inline_data_max, no extents): the data, stored inline in the metadata
     std::string bodyData GUARDED_BY(requestOwner);
 
     const std::string serverUrl;
