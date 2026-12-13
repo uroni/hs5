@@ -8771,7 +8771,18 @@ void S3Handler::onBodyChunked(std::unique_ptr<folly::IOBuf> body)
     }
 
     {
-        std::scoped_lock lock{ bodyMutex };
+        const bool inHttpThread = bodyInHttpThread();
+        std::unique_lock lock{ bodyMutex };
+        if (inHttpThread && bodyQueue.empty() && !hasBodyThread)
+        {
+            // Small object (see putObject): only hashed and appended to bodyData, which does not block
+            lock.unlock();
+            const auto offset = done_bytes;
+            done_bytes += body_bytes;
+            onBodyCPU(evb, self, offset, std::move(body));
+            dropRequestOwnerIfOwned();
+            return;
+        }
         const bool pause = bodyQueue.size() > 7;
         if (pause)
             downstream()->pauseIngress();
@@ -9297,6 +9308,24 @@ void S3Handler::finalizePutObject(folly::EventBase* evb, std::shared_ptr<S3Handl
     finish(commit());
 }
 
+bool S3Handler::bodyInHttpThread()
+{
+    if (request_action != Action::PutObject || awsChunkedEncoding)
+        return false;
+
+    std::scoped_lock lock(extents_mutex);
+    return extentsState == ExtentsState::Initialized && extents.empty();
+}
+
+bool S3Handler::canFinalizeInHttpThread()
+{
+    // Without waiting for the commit (see finalizePutObject), the match/protected check of write_finalize, the
+    // commit queue being throttled or defragmentation
+    return !sfs().get_auto_manual_commit() && !FLAGS_pre_sync_commit && !matchInfo &&
+           !buckets::isObjectLockEnabled(keyInfo.bucketId) &&
+           sfs().write_finalize_would_not_wait(make_key(keyInfo));
+}
+
 void S3Handler::onEOM() noexcept
 {
     assertInCallback();
@@ -9397,7 +9426,16 @@ void S3Handler::onEOM() noexcept
         if (awsChunkedEncoding && awsChunkedEncoding->trailerExpectedHash)
             trailerHash = folly::IOBuf::copyBuffer(*awsChunkedEncoding->trailerExpectedHash);
 
-        std::scoped_lock lock{ bodyMutex };
+        const bool inHttpThread = bodyInHttpThread() && canFinalizeInHttpThread();
+        std::unique_lock lock{ bodyMutex };
+        if (inHttpThread && bodyQueue.empty() && !hasBodyThread)
+        {
+            // finalizePutObject does not block (canFinalizeInHttpThread)
+            lock.unlock();
+            onBodyCPU(evb, self, body_eom_offset, std::move(trailerHash));
+            dropRequestOwnerIfOwned();
+            return;
+        }
         bodyQueue.emplace(BodyObj{ .offset = body_eom_offset, .body = std::move(trailerHash), .unpause = false });
         startReadBodyThread(evb);
     }

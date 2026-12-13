@@ -365,6 +365,10 @@ public:
     // by using this storage). If the storage is dead, callback is called with an error in the calling thread
     void commit_async(folly::Function<void(int64_t commit_errors)> callback);
 
+    // Whether write_finalize of fn without match info would (most likely) not wait: the commit queue is not close
+    // to being throttled (see wait_queue) and fn is not being defragmented
+    bool write_finalize_would_not_wait(const std::string& fn);
+
     bool empty_queue(bool background_queue);
 
     struct IterData

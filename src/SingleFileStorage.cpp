@@ -3794,9 +3794,23 @@ int64_t SingleFileStorage::rm_tmp(int64_t idx, MDB_txn* txn, THREAD_ID tid)
     return 0;
 }
 
+namespace
+{
+    // Commit queue size above which modifications wait (see wait_queue)
+    constexpr size_t commit_queue_throttle_max = 1000;
+} // namespace
+
+bool SingleFileStorage::write_finalize_would_not_wait(const std::string& fn)
+{
+    std::scoped_lock lock(mutex);
+    // Half of the throttle limit, as the queue might grow until write_finalize
+    return !is_dead && commit_queue.size() < commit_queue_throttle_max / 2 &&
+           defrag_items.find(fn) == defrag_items.end();
+}
+
 void SingleFileStorage::wait_queue(std::unique_lock<std::mutex>& lock, bool background_queue, bool defrag_check)
 {
-    size_t throttle_max = 1000;
+    const size_t throttle_max = commit_queue_throttle_max;
     auto& sel_queue = background_queue ? commit_background_queue : commit_queue;
     while (sel_queue.size() > throttle_max && !is_dead)
     {
