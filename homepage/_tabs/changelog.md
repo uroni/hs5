@@ -7,6 +7,26 @@ title: Changelog
 
 Release notes for all HS5 releases. Binaries are available on the [GitHub releases page](https://github.com/uroni/hs5/releases).
 
+## 1.8.0
+
+*Released 2026-12-13* · [GitHub release](https://github.com/uroni/hs5/releases/tag/1.8.0)
+
+{% raw %}
+### New features
+
+ * Store small objects inline in the object metadata instead of the data file (up to INLINE_DATA_MAX bytes, default 1365, `0` disables it):
+   * [Redis values and AMQP message bodies](https://github.com/uroni/hs5/commit/42db005d411b8a2088a356091ace44bcd1092e82)
+   * [S3 objects](https://github.com/uroni/hs5/commit/fcb0b05b4c6393b146e7f4c12c73671bdf8a84d7)
+   * [Small Redis hashes, sets and sorted sets (as the value of their key)](https://github.com/uroni/hs5/commit/269a02792be832cf18d9c92ba4db3758415fa3ac)
+
+### Bug fixes
+
+ * [Fix sequencers of S3 event notifications posted to AMQP queues not being ordered like the changes were applied (e.g. with concurrent PUTs to the same key). The message-id header is now 16 hex digits](https://github.com/uroni/hs5/commit/322e37e6bea50a27a30fbe3f8649bdcc3e2bff2c)
+ * [Fix GET responses of empty objects not being finished](https://github.com/uroni/hs5/commit/37be5dc1b04ee5c5101ace38c895b123608b693f)
+
+**Full Changelog**: https://github.com/uroni/hs5/compare/1.7.0...1.8.0
+{% endraw %}
+
 ## 1.7.0
 
 *Released 2026-12-12* · [GitHub release](https://github.com/uroni/hs5/releases/tag/1.7.0)
