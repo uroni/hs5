@@ -720,6 +720,8 @@ private:
     std::string compress_filename(const std::string& fn);
 
     SFragInfo get_frag_info(MDB_txn* txn, const std::string_view fn, bool parse_data, const bool read_newest, const bool read_oldest = false);
+    // Parses a dbi_main value into ret (offset -1 on error)
+    void parse_frag_info(const std::string_view value, SFragInfo& ret);
 
     bool generate_free_len_idx(MDB_txn* txn);
 
@@ -954,6 +956,14 @@ private:
     ListCommitKeyView list_commit_key_view(const std::string_view fn) const;
     // Entry of fn in list_commit_items (added if it does not exist). Requires mutex to be locked
     ListCommitItem& list_commit_item(const std::string_view fn);
+    // Value of fn in dbi_main (nullptr if deleted) if fn is a commit item whose modifications were all applied,
+    // so reads do not have to go through the commit thread. Unset otherwise. Requires mutex to be locked
+    std::optional<std::shared_ptr<const std::string>> applied_commit_item_value(const std::string_view fn);
+#ifndef NDEBUG
+    // Asserts that the values of applied commit items are the values in txn (commit thread, mutex locked)
+    void check_applied_commit_item_values(MDB_txn* txn);
+    size_t applied_value_check_round = 0;
+#endif
 
     // Values written to dbi_main while the current commit item is applied (commit thread), so the values for
     // list_commit_items are not read back from the LMDB. nullptr: deleted. Only recorded if record_main_writes is set

@@ -2542,6 +2542,14 @@ SingleFileStorage::ReadPrepareResult SingleFileStorage::read_prepare(const std::
         return ReadPrepareResult{ ENOTRECOVERABLE };
     }
 
+    const bool read_newest = (flags & ReadNewest);
+    const bool read_oldest = (flags & ReadOldest);
+    // Key of the found version differs from fn
+    const bool read_find = read_newest || read_oldest;
+
+    // Of a commit item whose modifications were all applied
+    std::optional<SFragInfo> applied_frag_info;
+
     // Without modified items (commit_items_count is incremented before a modification is queued), fn is no commit item
     if ((flags & ReadUnsynced) == 0 && commit_items_count.load(std::memory_order_acquire) > 0)
     {
@@ -2549,17 +2557,44 @@ SingleFileStorage::ReadPrepareResult SingleFileStorage::read_prepare(const std::
 
         if (is_commit_item(fn))
         {
-            flags |= ReadUnsynced;
+            std::optional<std::shared_ptr<const std::string>> value;
+            if (!read_find)
+                value = applied_commit_item_value(fn);
+
+            if (value)
+            {
+                // Registered like by the commit thread for ReadFragInfo, before the mutex is unlocked
+                auto& fi = applied_frag_info.emplace();
+                if (*value)
+                    parse_frag_info(**value, fi);
+
+                if (fi.offset != -1)
+                {
+                    if (!(flags & ReadSkipAddReading) && (fi.offset != 0 || fi.len > 0))
+                        add_reading_item(fi);
+                    else if ((flags & ReadAddReadingCallback) && add_reading_callback && fi.offset == 0 && fi.len == 0 && fi.md5sum.size() > 1)
+                        add_reading_callback(fn, fi);
+                }
+            }
+            else
+            {
+                flags |= ReadUnsynced;
+            }
         }
     }
 
-    const bool read_newest = (flags & ReadNewest);
-    const bool read_oldest = (flags & ReadOldest);
-    // Key of the found version differs from fn
-    const bool read_find = read_newest || read_oldest;
-
     SFragInfo frag_info;
-    if ((flags & ReadUnsynced) == 0)
+    if (applied_frag_info)
+    {
+        frag_info = std::move(*applied_frag_info);
+
+        if (frag_info.offset == -1)
+        {
+            XLOG(INFO) << "Could not find metadata for fragment " << fn << " in applied commit items sfs " << db_path;
+            return ReadPrepareResult{ ENOENT };
+        }
+    }
+    else if ((flags & ReadUnsynced) == 0)
     {
         // Extents freed while looking up and registering may have been released without seeing the registration
         const auto free_gen = free_generation.load(std::memory_order_acquire);
@@ -2679,19 +2714,34 @@ SingleFileStorage::ReadPrepareResult SingleFileStorage::check_existence(const st
         return ReadPrepareResult{ ENOTRECOVERABLE };
     }
 
+    const bool read_newest = (flags & ReadNewest);
+    const bool read_oldest = (flags & ReadOldest);
+    const bool read_find = read_newest || read_oldest;
+
     if ((flags & ReadUnsynced) == 0 && commit_items_count.load(std::memory_order_acquire) > 0)
     {
         std::unique_lock lock(mutex);
 
         if (is_commit_item(fn))
         {
+            std::optional<std::shared_ptr<const std::string>> value;
+            if (!read_find)
+                value = applied_commit_item_value(fn);
+
+            if (value)
+            {
+                // Without parsing the data (like get_frag_info with parse_data=false)
+                if (!*value)
+                {
+                    XLOG(INFO) << "Could not find metadata for fragment " << fn << " in applied commit items sfs " << db_path;
+                    return ReadPrepareResult{ ENOENT };
+                }
+                return ReadPrepareResult{ 0 };
+            }
+
             flags |= ReadUnsynced;
         }
     }
-
-    const bool read_newest = (flags & ReadNewest);
-    const bool read_oldest = (flags & ReadOldest);
-    const bool read_find = read_newest || read_oldest;
 
     ReadPrepareResult res{ 0 };
 
@@ -6829,18 +6879,25 @@ SingleFileStorage::SFragInfo SingleFileStorage::get_frag_info(MDB_txn* txn, cons
         return ret;
     }
 
-    CRData rdata(reinterpret_cast<char*>(tvalue.mv_data), tvalue.mv_size);
+    parse_frag_info(std::string_view(reinterpret_cast<char*>(tvalue.mv_data), tvalue.mv_size), ret);
+
+    return ret;
+}
+
+void SingleFileStorage::parse_frag_info(const std::string_view value, SFragInfo& ret)
+{
+    CRData rdata(value.data(), value.size());
 
     if (!rdata.getVarInt(&ret.offset) || !rdata.getVarInt(&ret.len))
     {
-        XLOG(ERR) << "LMDB: Error extracting offset and len from fragment info txn=" << std::to_string(reinterpret_cast<int64_t>(txn)) << " sfs " << db_path;
+        XLOG(ERR) << "LMDB: Error extracting offset and len from fragment info sfs " << db_path;
         ret = SFragInfo();
     }
     else
     {
         if (!read_extra_exts(ret.offset, rdata, ret.extra_exts))
         {
-            XLOG(ERR) << "LMDB: Error reading extra exts from fragment info txn=" << std::to_string(reinterpret_cast<int64_t>(txn)) << " sfs " << db_path;
+            XLOG(ERR) << "LMDB: Error reading extra exts from fragment info sfs " << db_path;
             ret = SFragInfo();
         }
 
@@ -6849,12 +6906,10 @@ SingleFileStorage::SFragInfo SingleFileStorage::get_frag_info(MDB_txn* txn, cons
             if (!rdata.getVarInt(&ret.last_modified) ||
                 !rdata.getStr2(&ret.md5sum))
             {
-                XLOG(WARN) << "LMDB: Error reading last_modified, md5sum txn=" << std::to_string(reinterpret_cast<int64_t>(txn)) << " sfs " << db_path;
+                XLOG(WARN) << "LMDB: Error reading last_modified, md5sum sfs " << db_path;
             }
         }
     }
-
-    return ret;
 }
 
 bool SingleFileStorage::generate_free_len_idx(MDB_txn* txn)
@@ -8937,6 +8992,10 @@ void SingleFileStorage::operator()()
             decr_commit_item(*applying_commit_item);
             applying_commit_item.reset();
         }
+#ifndef NDEBUG
+        if (commit_errors == 0)
+            check_applied_commit_item_values(txn);
+#endif
     }
 
     if (is_dead && !do_quit)
@@ -10534,6 +10593,50 @@ void SingleFileStorage::update_commit_items_count()
 SingleFileStorage::ListCommitKeyView SingleFileStorage::list_commit_key_view(const std::string_view fn) const
 {
     return ListCommitKeyView{ .fn = fn, .decoded = decode_key_func(fn) };
+}
+
+#ifndef NDEBUG
+void SingleFileStorage::check_applied_commit_item_values(MDB_txn* txn)
+{
+    // Values used by reads (applied_commit_item_value) have to be the values in the LMDB. Checks a rotating subset
+    // of at most max_checks items each call
+    constexpr size_t max_checks = 256;
+    const size_t stride = (list_commit_items.size() + max_checks - 1) / max_checks;
+    if (stride == 0)
+        return;
+    ++applied_value_check_round;
+    size_t idx = 0;
+    for (const auto& [key, item] : list_commit_items)
+    {
+        if ((idx++ + applied_value_check_round) % stride != 0 || item.refs > 0 || !item.value)
+            continue;
+
+        MDB_val tkey{ .mv_size = key.fn.size(), .mv_data = const_cast<char*>(key.fn.data()) };
+        MDB_val tval;
+        const int rc = mdb_get(txn, dbi_main, &tkey, &tval);
+        assert(rc == 0 || rc == MDB_NOTFOUND);
+        if (rc == 0)
+            assert(*item.value && **item.value == std::string_view(reinterpret_cast<const char*>(tval.mv_data), tval.mv_size));
+        else
+            assert(!*item.value);
+    }
+}
+#endif
+
+std::optional<std::shared_ptr<const std::string>> SingleFileStorage::applied_commit_item_value(const std::string_view fn)
+{
+    if (!list_commit_items_used())
+        return std::nullopt;
+
+    // The value is set together with decrementing refs (commit thread). New modifications increment refs first,
+    // so the value is current while the mutex is locked (and extents registered for reading before unlocking
+    // cannot be freed without the commit thread seeing the registration)
+    const auto view = list_commit_key_view(fn);
+    const auto it = list_commit_items.lower_bound(view);
+    if (it == list_commit_items.end() || list_commit_items.key_comp()(view, it->first) || it->second.refs > 0)
+        return std::nullopt;
+
+    return it->second.value;
 }
 
 SingleFileStorage::ListCommitItem& SingleFileStorage::list_commit_item(const std::string_view fn)
