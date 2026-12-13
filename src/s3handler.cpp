@@ -8772,7 +8772,7 @@ void S3Handler::onBodyChunked(std::unique_ptr<folly::IOBuf> body)
 
     {
         const bool inHttpThread = bodyInHttpThread();
-        std::unique_lock lock{ bodyMutex };
+        CondVarLock lock{ bodyMutex };
         if (inHttpThread && bodyQueue.empty() && !hasBodyThread)
         {
             // Small object (see putObject): only hashed and appended to bodyData, which does not block
@@ -9199,7 +9199,7 @@ void S3Handler::finalizePutObject(folly::EventBase* evb, std::shared_ptr<S3Handl
     }
 
     // Sends the response after the commit. Requires the request owner token (and moves it on)
-    auto finish = [this, evb, self, changeMessages = std::move(changeMessages), etagBin = md5sumBinFromData(md5sum), lastModified, copySourceVersion](const bool commitOk) mutable NO_THREAD_SAFETY_ANALYSIS
+    auto finish = [this, evb, self, changeMessages = std::move(changeMessages), etagBin = md5sumBinFromData(md5sum), lastModified, copySourceVersion](const bool commitOk) RELEASE(this->requestOwner) NO_THREAD_SAFETY_ANALYSIS mutable
     {
         if (!commitOk)
         {
@@ -9210,7 +9210,7 @@ void S3Handler::finalizePutObject(folly::EventBase* evb, std::shared_ptr<S3Handl
 
         XLOGF(DBG0, "Successfully wrote object {} etag {}", keyInfo.key, folly::hexlify(etagBin));
 
-        runInHttpThreadWithOwner(evb, self, [this, changeMessages = std::move(changeMessages), etagBin = std::move(etagBin), lastModified, copySourceVersion]() mutable REQUIRES(this->httpThread, this->requestOwner)
+        runInHttpThreadWithOwner(evb, self, [this, changeMessages = std::move(changeMessages), etagBin = std::move(etagBin), lastModified, copySourceVersion]() REQUIRES(this->httpThread, this->requestOwner) mutable
                                  {
                 if (changeMessages)
                     changeMessages->applied();
@@ -9296,7 +9296,7 @@ void S3Handler::finalizePutObject(folly::EventBase* evb, std::shared_ptr<S3Handl
     if (!sfs().get_auto_manual_commit() && !FLAGS_pre_sync_commit)
     {
         releaseRequestOwner();
-        sfs().commit_async([self, finish = std::move(finish)](const int64_t commitErrors) mutable NO_THREAD_SAFETY_ANALYSIS
+        sfs().commit_async([self, finish = std::move(finish)](const int64_t commitErrors) NO_THREAD_SAFETY_ANALYSIS mutable
                            {
                                // In the commit thread (or this thread if the storage is dead), which must not wait for
                                // anything (e.g. the storage)
@@ -9426,15 +9426,23 @@ void S3Handler::onEOM() noexcept
         if (awsChunkedEncoding && awsChunkedEncoding->trailerExpectedHash)
             trailerHash = folly::IOBuf::copyBuffer(*awsChunkedEncoding->trailerExpectedHash);
 
-        const bool inHttpThread = bodyInHttpThread() && canFinalizeInHttpThread();
-        std::unique_lock lock{ bodyMutex };
+        const bool inHttpThread = bodyInHttpThread();
+        CondVarLock lock{ bodyMutex };
         if (inHttpThread && bodyQueue.empty() && !hasBodyThread)
         {
-            // finalizePutObject does not block (canFinalizeInHttpThread)
             lock.unlock();
-            onBodyCPU(evb, self, body_eom_offset, std::move(trailerHash));
-            dropRequestOwnerIfOwned();
-            return;
+            // Prepared and no body thread (only started by this thread), so the token is free until onBodyCPU
+            takeRequestOwner();
+            const bool canFinalize = canFinalizeInHttpThread();
+            releaseRequestOwner();
+            if (canFinalize)
+            {
+                // finalizePutObject does not block
+                onBodyCPU(evb, self, body_eom_offset, std::move(trailerHash));
+                dropRequestOwnerIfOwned();
+                return;
+            }
+            lock.lock();
         }
         bodyQueue.emplace(BodyObj{ .offset = body_eom_offset, .body = std::move(trailerHash), .unpause = false });
         startReadBodyThread(evb);

@@ -537,9 +537,9 @@ private:
     void finalizePutObject(folly::EventBase* evb, std::shared_ptr<S3Handler> self, const int64_t lastModified, const int64_t copySourceVersion) RELEASE(requestOwner);
     // Whether the body of a small (inline) PutObject is processed in the HTTP thread instead of the body thread:
     // it was prepared (so onBodyCPU does not wait for it) without extents, which only happens for small objects
-    bool bodyInHttpThread() EXCLUDES(extents_mutex);
+    bool bodyInHttpThread() REQUIRES(httpThread) EXCLUDES(extents_mutex);
     // Whether finalizePutObject of a small PutObject does not block, so it can run in the HTTP thread
-    bool canFinalizeInHttpThread() REQUIRES(httpThread);
+    bool canFinalizeInHttpThread() REQUIRES(httpThread, requestOwner);
 
     bool serializeMetadataValues(CWData& wdata);
     bool unserializeMetadataValues(CRData& rdata);
