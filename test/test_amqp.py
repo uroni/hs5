@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import datetime
 import json
+import os
 import threading
 import time
 
@@ -1041,6 +1042,90 @@ def test_amqp_s3_changes(tmp_path: Path, testrun_uid: str):
         rec = next_record()
         assert rec["eventName"] == "ObjectCreated:Put"
         assert rec["s3"]["object"]["key"] == "durable"
+        conn.close()
+    finally:
+        runner.stop(cleanup=True, kill=False)
+
+
+def test_amqp_inline_messages(tmp_path: Path, testrun_uid: str):
+    # Small bodies are stored inline in the object metadata (object data empty).
+    # Not kept in memory, so deliveries read the messages from storage
+    inline_max = 2048
+    runner = Hs5Runner(
+        tmp_path,
+        data_file_size_limit_mb=100,
+        testrun_uid=testrun_uid,
+        with_amqp=True,
+        extra_args=[
+            f"--amqp_inline_message_max={inline_max}",
+            "--amqp_memory_message_max=0",
+        ],
+    )
+    try:
+        bodies = [b"", b"x", os.urandom(inline_max), os.urandom(inline_max + 1)]
+
+        conn = connect(runner)
+        ch = conn.channel()
+        ch.queue_declare("inl", durable=True)
+        ch.confirm_delivery()
+        for i, body in enumerate(bodies):
+            ch.basic_publish(
+                "",
+                "inl",
+                body,
+                pika.BasicProperties(
+                    delivery_mode=2, content_type="application/octet-stream",
+                    headers={"i": i},
+                ),
+            )
+
+        # Only the message larger than inline_max has object data
+        s3 = runner.get_s3_client()
+        runner.commit_storage(s3)
+        sizes = sorted(
+            v.get("Size", -1)
+            for v in s3.list_object_versions(
+                Bucket=runner.amqp_bucket(), Prefix="q/"
+            ).get("Versions", [])
+        )
+        assert sizes == [0, 0, 0, inline_max + 1]
+
+        # Unacknowledged (requeued when the connection is closed)
+        def get_all(redelivered: bool):
+            for i, body in enumerate(bodies):
+                method, props, got = get_msg(ch, "inl")
+                assert got == body
+                assert method.redelivered == redelivered
+                assert props.content_type == "application/octet-stream"
+                assert props.headers == {"i": i}
+
+        get_all(False)
+        conn.close()
+
+        runner.restart()
+        conn = connect(runner)
+        ch = conn.channel()
+        get_all(True)
+
+        # Dead lettering an inline message
+        ch.exchange_declare("dlx", "direct")
+        ch.queue_declare("dead")
+        ch.queue_bind("dead", "dlx", "dead-rk")
+        ch.queue_declare(
+            "work_dl",
+            arguments={
+                "x-dead-letter-exchange": "dlx",
+                "x-dead-letter-routing-key": "dead-rk",
+            },
+        )
+        dl_body = os.urandom(100)
+        ch.basic_publish("", "work_dl", dl_body)
+        method, _, _ = get_msg(ch, "work_dl")
+        ch.basic_reject(tag(method), requeue=False)
+        _, props, body = get_msg(ch, "dead", auto_ack=True)
+        assert body == dl_body
+        assert props.headers is not None
+        assert props.headers["x-first-death-reason"] == "rejected"
         conn.close()
     finally:
         runner.stop(cleanup=True, kill=False)
