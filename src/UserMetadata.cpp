@@ -6,6 +6,7 @@
 #include "utils.h"
 #include <folly/logging/LogLevel.h>
 #include <folly/logging/xlog.h>
+#include <strings.h>
 
 bool UserMetadata::deserialize(CRData& rdata)
 {
@@ -40,9 +41,10 @@ bool UserMetadata::parseMetadataValues(proxygen::HTTPMessage& headers)
     std::unordered_map<std::string, size_t> metaKeys;
     headers.getHeaders().forEach([&](const std::string& header, const std::string& value)
                                  {
-        const auto headerLower = asciiToLower(header);
-        if(headerLower.starts_with("x-amz-meta-"))
+        constexpr std::string_view metaPrefix = "x-amz-meta-";
+        if(header.size() >= metaPrefix.size() && strncasecmp(header.data(), metaPrefix.data(), metaPrefix.size()) == 0)
         {
+            const auto headerLower = asciiToLower(header);
             const auto metaKey = headerLower.substr(11);
             usedSize+= metaKey.size();
             std::string metaVal = rfc2047Decode(value);
