@@ -4098,6 +4098,70 @@ def test_legal_hold_enforced_at_commit(hs5_no_precheck: Hs5Runner):
     )
 
 
+@pytest.mark.parametrize("cancel_at", ["finalize", "body"])
+def test_put_cancelled_concurrent_put_same_key(
+    hs5_modify_delay: Hs5Runner, cancel_at: str
+):
+    """Two concurrent PUTs to one key, the client closes one connection once the
+    other returned 200. The server sleeps in finalize before the metadata write,
+    so with cancel_at="finalize" the close happens during that write. The key
+    must stay readable with one of the two uploads and no space may leak"""
+    hs5 = hs5_modify_delay
+    s3_client = hs5.get_s3_client()
+    bucket = hs5.testbucketname()
+    key = "race.bin"
+
+    old_data = os.urandom(100 * 1024)
+    a_data = os.urandom(300 * 1024)
+    b_data = os.urandom(336 * 1024)
+    s3_client.put_object(Bucket=bucket, Key=key, Body=old_data)
+
+    url = urlsplit(
+        s3_client.generate_presigned_url(
+            "put_object", Params={"Bucket": bucket, "Key": key}, ExpiresIn=600
+        )
+    )
+    assert url.hostname is not None and url.port is not None
+
+    b_result: dict = {}
+
+    def put_b():
+        b_result["resp"] = s3_client.put_object(Bucket=bucket, Key=key, Body=b_data)
+
+    thread_b = threading.Thread(target=put_b)
+    thread_b.start()
+    time.sleep(0.3)
+
+    sock_a = socket.create_connection((url.hostname, url.port))
+    sock_a.sendall(
+        (
+            f"PUT {url.path}?{url.query} HTTP/1.1\r\n"
+            f"Host: {url.netloc}\r\n"
+            f"Content-Length: {len(a_data)}\r\n\r\n"
+        ).encode()
+    )
+    sock_a.sendall(a_data if cancel_at == "finalize" else a_data[: len(a_data) // 2])
+    # B returns 200 while A is still sleeping in finalize (it started later), or
+    # waiting for the rest of its body. Then the client gives up on A
+    thread_b.join()
+    assert b_result["resp"]["ResponseMetadata"]["HTTPStatusCode"] == 200
+    sock_a.close()
+
+    # Let A's finalize run to completion (2s delay)
+    time.sleep(2.5)
+
+    expected = a_data if cancel_at == "finalize" else b_data
+    obj = s3_client.get_object(Bucket=bucket, Key=key)
+    assert obj["Body"].read() == expected
+
+    listed = s3_client.list_objects_v2(Bucket=bucket).get("Contents", [])
+    assert [o.get("Key") for o in listed] == [key]
+    # The data file is not extended for never written reserved space, so size -
+    # free only settles after the next write. Leaked space would be counted as used
+    s3_client.put_object(Bucket=bucket, Key="other.bin", Body=os.urandom(65536))
+    hs5.wait_for_used(len(expected) + 65536, timeout=10)
+
+
 def test_legal_hold_race_with_delete(hs5_modify_delay: Hs5Runner):
     # The server sleeps before queueing the delete, and the legal hold is set during
     # that time. Either the delete has to fail, or it has to be applied (ordered before
