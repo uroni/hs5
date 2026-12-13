@@ -2182,10 +2182,6 @@ int SingleFileStorage::write_ext(const Ext& ext, const char* data, size_t data_s
                 XLOGF(DBG0, "Not writing data size {} to WAL file due to wal_write_data limit {}.", data_size, wal_write_data);
             }
         }
-
-        // TODO: Extend dirty mechanism to non-WAL usage
-        if (!walWrite)
-            data_file_dirty = true;
     }
 
     if (!walWriteThread && sel_data_file->pwriteFullFillPage(data, data_size, ext.data_file_offset) != data_size)
@@ -2200,6 +2196,9 @@ int SingleFileStorage::write_ext(const Ext& ext, const char* data, size_t data_s
         else
             return EIO;
     }
+
+    if (wal_file && !walWrite && wal_write_data >= 0)
+        data_file_dirty = true;
 
     if (walWrite &&
         !wal_file->writeData(ext.data_file_offset, data, data_size, walWriteThread))
@@ -2423,6 +2422,8 @@ int SingleFileStorage::write_int(const std::string& fn, const char* data,
                 else
                     return EIO;
             }
+            if (wal_file && wal_write_data >= 0)
+                data_file_dirty = true;
             data_offset += ext.len;
         }
         assert(data_offset == data_size);
