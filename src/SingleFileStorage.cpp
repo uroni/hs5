@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <fmt/format.h>
 #include <folly/Exception.h>
 #include <folly/File.h>
 #include <folly/FileUtil.h>
@@ -10896,6 +10897,14 @@ void SingleFileStorage::queue_linked(const SFragInfo& frag_info)
 
     while (curr)
     {
+        if (curr->action == FragAction::AddWithVersion)
+        {
+            assert(curr->len == 0 && curr->extra_exts.empty());
+            assert(curr->offset >= 0 && static_cast<size_t>(curr->offset) + 16 <= curr->md5sum.size());
+            fmt::format_to(curr->md5sum.begin() + curr->offset, "{:016X}", get_next_version());
+            curr->action = FragAction::Add;
+            curr->offset = 0;
+        }
         if (has_commit_item(curr->action))
             incr_commit_item(curr->fn);
         curr = curr->linked.get();

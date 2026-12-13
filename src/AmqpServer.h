@@ -83,9 +83,10 @@ public:
     // declareServerQueue, like via the default exchange), linked to a storage change: Stores the message data and
     // returns the frag info adding the message, to be linked to the storage change (so it is added in the same commit,
     // and only if the change is applied). The message is persistent (delivery mode 2), its body is stored inline.
-    // Returns nullptr on error or if the queue was deleted
+    // versionPos: Position in body of 16 hex digits replaced by a version when the storage change is queued (see
+    // SingleFileStorage::FragAction::AddWithVersion). Returns nullptr on error or if the queue was deleted
     std::unique_ptr<SingleFileStorage::SFragInfo> prepareLinkedPublish(const std::shared_ptr<Queue>& queue, const ServerMessageProps& props,
-                                                                       std::string_view body);
+                                                                       std::string_view body, std::optional<size_t> versionPos);
     // The storage change the message added by the frag info with fn (from prepareLinkedPublish for queue) was linked
     // to was applied: Makes the message ready for delivery
     void linkedPublishApplied(const std::shared_ptr<Queue>& queue, const std::string& fn);

@@ -117,7 +117,8 @@ public:
         DelFreemapWal = 19,
         AddFreemapWal = 20,
         ModifyData = 21,
-        ModifyMetadata = 22
+        ModifyMetadata = 22,
+        AddWithVersion = 23
     };
 
     struct SFragInfo;
@@ -799,6 +800,8 @@ private:
     // Remove items without queued modifications after an LMDB commit. Requires mutex to be locked
     void erase_committed_items();
 
+    // Counts the commit items of the linked frag infos and sets their versions (FragAction::AddWithVersion). Requires
+    // mutex to be locked
     void queue_linked(const SFragInfo& frag_info);
 
     bool with_rewrite;

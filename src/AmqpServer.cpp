@@ -3867,7 +3867,7 @@ std::shared_ptr<AmqpServer::Queue> AmqpServer::declareServerQueue(const std::str
 }
 
 std::unique_ptr<SingleFileStorage::SFragInfo> AmqpServer::prepareLinkedPublish(const std::shared_ptr<Queue>& queue, const ServerMessageProps& props,
-                                                                               const std::string_view body)
+                                                                               const std::string_view body, const std::optional<size_t> versionPos)
 {
     {
         std::scoped_lock qlock(queue->mutex);
@@ -3909,6 +3909,14 @@ std::unique_ptr<SingleFileStorage::SFragInfo> AmqpServer::prepareLinkedPublish(c
     frag->fn = make_key(queue->key, bucketId, version);
     frag->last_modified = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     frag->md5sum = std::move(prepared.metadata);
+    if (versionPos)
+    {
+        // Without data. The meta is the last metadata field and ends with the body
+        assert(extents.empty() && *versionPos + 16 <= body.size());
+        assert(frag->md5sum.size() >= body.size() && std::string_view(frag->md5sum).substr(frag->md5sum.size() - body.size()) == body);
+        frag->action = SingleFileStorage::FragAction::AddWithVersion;
+        frag->offset = static_cast<int64_t>(frag->md5sum.size() - body.size() + *versionPos);
+    }
     // Owned by the frag info now
     prepared.extents.clear();
     return frag;

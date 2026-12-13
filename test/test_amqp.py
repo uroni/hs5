@@ -1,8 +1,10 @@
 # Copyright Martin Raiber. All Rights Reserved.
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import datetime
+import hashlib
 import json
 import os
+import socket
 import threading
 import time
 
@@ -12,11 +14,13 @@ import pika.adapters.blocking_connection
 import pika.exceptions
 import pika.spec
 import pytest
+import re
 import requests
 
 from botocore.exceptions import ClientError
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit
 
 from hs5_fixture import Hs5Runner, hs5_amqp
 
@@ -892,11 +896,11 @@ def test_amqp_s3_changes(tmp_path: Path, testrun_uid: str):
                 rec["eventTime"], "%Y-%m-%dT%H:%M:%S.%f%z"
             )
             assert props.timestamp == int(event_time.timestamp())
-            # Message id unique per event (same for the queues): sequencer and
-            # a counter
-            seq, counter = props.message_id.split("-")
-            assert seq == rec["s3"]["object"]["sequencer"]
-            assert counter.isdigit()
+            # Message id unique per event (same for the queues)
+            assert isinstance(props.message_id, str)
+            assert re.fullmatch(r"[0-9A-F]{16}", props.message_id)
+            assert re.fullmatch(r"[0-9A-F]{16}", rec["s3"]["object"]["sequencer"])
+            assert rec["s3"]["object"]["sequencer"] != "0" * 16
             assert (props.message_id, queue) not in message_ids
             message_ids.add((props.message_id, queue))
             # Fields of S3 event notifications
@@ -1047,6 +1051,133 @@ def test_amqp_s3_changes(tmp_path: Path, testrun_uid: str):
         runner.stop(cleanup=True, kill=False)
 
 
+def test_amqp_s3_changes_concurrent_same_key(tmp_path: Path, testrun_uid: str):
+    # Two concurrent PUTs to one key. The first one sleeps after its change
+    # messages were prepared, so the second one is started later but could be
+    # applied first. The sequencer has to be ordered like the changes were
+    # applied (the event with the highest sequencer is the current object)
+    runner = Hs5Runner(
+        tmp_path,
+        data_file_size_limit_mb=100,
+        testrun_uid=testrun_uid,
+        with_amqp=True,
+        extra_args=[
+            "--post_s3_changes_to_amqp_queues",
+            "s3events",
+            "--test_delay_after_first_s3_change_prepare_ms=2000",
+        ],
+    )
+    try:
+        s3 = runner.get_s3_client()
+        bucket = runner.testbucketname()
+        key = "race"
+
+        def put_a():
+            s3.put_object(Bucket=bucket, Key=key, Body=b"a")
+
+        thread_a = threading.Thread(target=put_a)
+        thread_a.start()
+        time.sleep(0.5)
+        s3.put_object(Bucket=bucket, Key=key, Body=b"b")
+        thread_a.join()
+
+        current_etag = s3.head_object(Bucket=bucket, Key=key)["ETag"].strip('"')
+
+        conn = connect(runner)
+        ch = conn.channel()
+        objs = []
+        for _ in range(2):
+            _, _, body = get_msg(ch, "s3events", auto_ack=True)
+            objs.append(json.loads(body)["Records"][0]["s3"]["object"])
+        assert ch.basic_get("s3events") == (None, None, None)
+        conn.close()
+
+        assert {o["eTag"] for o in objs} == {
+            hashlib.md5(b"a").hexdigest(),
+            hashlib.md5(b"b").hexdigest(),
+        }
+        # Sequencer (fixed width hex) ordered like the changes were applied
+        newest = max(objs, key=lambda o: o["sequencer"])
+        assert newest["eTag"] == current_etag
+    finally:
+        runner.stop(cleanup=True, kill=False)
+
+
+@pytest.mark.parametrize("versioning", [False, True])
+def test_amqp_s3_changes_overlapping_puts(
+    tmp_path: Path, testrun_uid: str, versioning: bool
+):
+    # Two overlapping PUTs to one key: A starts first, but its body is only
+    # completed after B finished. The event with the highest sequencer has to
+    # be the current object (with versioning: the latest version)
+    runner = Hs5Runner(
+        tmp_path,
+        data_file_size_limit_mb=100,
+        testrun_uid=testrun_uid,
+        with_amqp=True,
+        extra_args=["--post_s3_changes_to_amqp_queues", "s3events"],
+    )
+    try:
+        s3 = runner.get_s3_client()
+        bucket = runner.testbucketname()
+        key = "overlap"
+        if versioning:
+            s3.put_bucket_versioning(
+                Bucket=bucket, VersioningConfiguration={"Status": "Enabled"}
+            )
+
+        a_data = b"a" * 100000
+        b_data = b"b" * 1000
+
+        url = urlsplit(
+            s3.generate_presigned_url(
+                "put_object", Params={"Bucket": bucket, "Key": key}, ExpiresIn=600
+            )
+        )
+        assert url.hostname is not None and url.port is not None
+        sock_a = socket.create_connection((url.hostname, url.port))
+        try:
+            sock_a.sendall(
+                (
+                    f"PUT {url.path}?{url.query} HTTP/1.1\r\n"
+                    f"Host: {url.netloc}\r\n"
+                    f"Content-Length: {len(a_data)}\r\n\r\n"
+                ).encode()
+            )
+            sock_a.sendall(a_data[: len(a_data) // 2])
+            # A started (and got its version, with versioning)
+            time.sleep(0.5)
+            s3.put_object(Bucket=bucket, Key=key, Body=b_data)
+            sock_a.sendall(a_data[len(a_data) // 2 :])
+            assert sock_a.recv(4096).startswith(b"HTTP/1.1 200")
+        finally:
+            sock_a.close()
+
+        current_etag = s3.head_object(Bucket=bucket, Key=key)["ETag"].strip('"')
+
+        conn = connect(runner)
+        ch = conn.channel()
+        objs = []
+        for _ in range(2):
+            _, _, body = get_msg(ch, "s3events", auto_ack=True)
+            objs.append(json.loads(body)["Records"][0]["s3"]["object"])
+        assert ch.basic_get("s3events") == (None, None, None)
+        conn.close()
+
+        assert {o["eTag"] for o in objs} == {
+            hashlib.md5(a_data).hexdigest(),
+            hashlib.md5(b_data).hexdigest(),
+        }
+        newest = max(objs, key=lambda o: o["sequencer"])
+        assert newest["eTag"] == current_etag
+        if versioning:
+            versions = s3.list_object_versions(Bucket=bucket, Prefix=key)["Versions"]
+            latest = [v.get("VersionId") for v in versions if v.get("IsLatest")]
+            assert latest == [newest["versionId"]]
+    finally:
+        runner.stop(cleanup=True, kill=False)
+
+
 def test_amqp_inline_messages(tmp_path: Path, testrun_uid: str):
     # Small bodies are stored inline in the object metadata (object data empty).
     # Not kept in memory, so deliveries read the messages from storage
@@ -1127,5 +1258,146 @@ def test_amqp_inline_messages(tmp_path: Path, testrun_uid: str):
         assert props.headers is not None
         assert props.headers["x-first-death-reason"] == "rejected"
         conn.close()
+    finally:
+        runner.stop(cleanup=True, kill=False)
+
+
+def test_amqp_s3_changes_sequencer_order(tmp_path: Path, testrun_uid: str):
+    # Sequential changes of a key have increasing sequencers: without and with
+    # versioning (also when versioning is enabled in between, when deleting a
+    # version and after a restart)
+    runner = Hs5Runner(
+        tmp_path,
+        data_file_size_limit_mb=100,
+        testrun_uid=testrun_uid,
+        with_amqp=True,
+        extra_args=["--post_s3_changes_to_amqp_queues", "s3events"],
+    )
+    try:
+        s3 = runner.get_s3_client()
+        bucket = runner.testbucketname()
+        key = "seq"
+        sequencers: list[tuple[str, str]] = []
+
+        def expect_event(event_name: str):
+            conn = connect(runner)
+            ch = conn.channel()
+            _, _, body = get_msg(ch, "s3events", auto_ack=True)
+            assert ch.basic_get("s3events") == (None, None, None)
+            conn.close()
+            rec = json.loads(body)["Records"][0]
+            assert rec["eventName"] == event_name
+            sequencers.append((event_name, rec["s3"]["object"]["sequencer"]))
+
+        s3.put_object(Bucket=bucket, Key=key, Body=b"1")
+        expect_event("ObjectCreated:Put")
+        s3.delete_object(Bucket=bucket, Key=key)
+        expect_event("ObjectRemoved:Delete")
+        s3.put_object(Bucket=bucket, Key=key, Body=b"2")
+        expect_event("ObjectCreated:Put")
+
+        s3.put_bucket_versioning(
+            Bucket=bucket, VersioningConfiguration={"Status": "Enabled"}
+        )
+        v1 = s3.put_object(Bucket=bucket, Key=key, Body=b"3")["VersionId"]
+        expect_event("ObjectCreated:Put")
+        s3.put_object(Bucket=bucket, Key=key, Body=b"4")
+        expect_event("ObjectCreated:Put")
+        s3.delete_object(Bucket=bucket, Key=key, VersionId=v1)
+        expect_event("ObjectRemoved:Delete")
+        s3.delete_object(Bucket=bucket, Key=key)
+        expect_event("ObjectRemoved:DeleteMarkerCreated")
+        s3.delete_objects(Bucket=bucket, Delete={"Objects": [{"Key": key}]})
+        expect_event("ObjectRemoved:DeleteMarkerCreated")
+
+        # The counter is persisted. Acks are committed lazily (every 500 ms)
+        time.sleep(1.5)
+        runner.commit_storage(s3)
+        runner.restart()
+        s3 = runner.get_s3_client()
+        s3.put_object(Bucket=bucket, Key=key, Body=b"5")
+        expect_event("ObjectCreated:Put")
+
+        values = [seq for _, seq in sequencers]
+        assert all(re.fullmatch(r"[0-9A-F]{16}", v) for v in values)
+        assert values == sorted(values) and len(set(values)) == len(values), sequencers
+    finally:
+        runner.stop(cleanup=True, kill=False)
+
+
+def test_amqp_s3_changes_concurrent_delete_version(tmp_path: Path, testrun_uid: str):
+    # Deleting a version takes its sequencer, then (while it sleeps before being
+    # queued) a new version is added. Applying the events in sequencer order
+    # (version aware) results in the actual versions, and the event with the
+    # highest sequencer is the latest version
+    runner = Hs5Runner(
+        tmp_path,
+        data_file_size_limit_mb=100,
+        testrun_uid=testrun_uid,
+        with_amqp=True,
+        extra_args=["--post_s3_changes_to_amqp_queues", "s3events"],
+    )
+    try:
+        s3 = runner.get_s3_client()
+        bucket = runner.testbucketname()
+        key = "delver"
+        s3.put_bucket_versioning(
+            Bucket=bucket, VersioningConfiguration={"Status": "Enabled"}
+        )
+        v1 = s3.put_object(Bucket=bucket, Key=key, Body=b"1")["VersionId"]
+        v2 = s3.put_object(Bucket=bucket, Key=key, Body=b"2")["VersionId"]
+
+        conn = connect(runner)
+        ch = conn.channel()
+        for _ in range(2):
+            get_msg(ch, "s3events", auto_ack=True)
+        conn.close()
+
+        # Delay the first change after the restart (the delete). Acks are
+        # committed lazily (every 500 ms)
+        time.sleep(1.5)
+        runner.commit_storage(s3)
+        runner.args.append("--test_delay_after_first_s3_change_prepare_ms=2000")
+        runner.restart()
+        s3 = runner.get_s3_client()
+
+        thread = threading.Thread(
+            target=lambda: s3.delete_object(Bucket=bucket, Key=key, VersionId=v1)
+        )
+        thread.start()
+        time.sleep(0.5)
+        v3 = s3.put_object(Bucket=bucket, Key=key, Body=b"3")["VersionId"]
+        thread.join()
+
+        conn = connect(runner)
+        ch = conn.channel()
+        records = []
+        for _ in range(2):
+            _, _, body = get_msg(ch, "s3events", auto_ack=True)
+            records.append(json.loads(body)["Records"][0])
+        assert ch.basic_get("s3events") == (None, None, None)
+        conn.close()
+
+        events = {r["eventName"]: r["s3"]["object"] for r in records}
+        assert events.keys() == {"ObjectCreated:Put", "ObjectRemoved:Delete"}
+        put, delete = events["ObjectCreated:Put"], events["ObjectRemoved:Delete"]
+        assert put["versionId"] == v3 and delete["versionId"] == v1
+        # The delete took its sequencer before the new version was added
+        assert delete["sequencer"] < put["sequencer"]
+
+        listed = s3.list_object_versions(Bucket=bucket, Prefix=key)["Versions"]
+        assert {v.get("VersionId") for v in listed} == {v2, v3}
+        latest = [v.get("VersionId") for v in listed if v.get("IsLatest")]
+        assert latest == [v3]
+
+        versions = {v1, v2}
+        for obj in sorted(events.values(), key=lambda o: o["sequencer"]):
+            if obj is delete:
+                versions.discard(obj["versionId"])
+            else:
+                versions.add(obj["versionId"])
+        assert versions == {v2, v3}
+        newest = max(events.values(), key=lambda o: o["sequencer"])
+        assert newest["versionId"] == latest[0]
     finally:
         runner.stop(cleanup=True, kill=False)

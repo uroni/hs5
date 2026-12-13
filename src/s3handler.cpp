@@ -78,6 +78,7 @@ DEFINE_int64(commit_after_ms, 30000, "If manual commit is enabled, wait this amo
 DEFINE_bool(check_conditional_headers_before_upload, true, "Check conditional HTTP headers like If-Match before upload on PUT (for testing)");
 DEFINE_int32(test_delay_before_modify_ms, 0, "Sleep before queueing an object overwrite/delete (for testing)");
 DEFINE_int32(test_delay_after_protected_check_ms, 0, "Sleep after deciding if an object overwrite/delete needs a protected check and before queueing it (for testing)");
+DEFINE_int32(test_delay_after_first_s3_change_prepare_ms, 0, "Sleep after preparing the messages of the first S3 change (posted to AMQP queues) and before queueing the change (for testing)");
 DEFINE_int32(test_delay_get_prepare_ms, 0, "Sleep before preparing a GET/HEAD object read (for testing)");
 DEFINE_int64(get_in_worker_threshold, 0, "Handle GET/HEAD object requests in the HTTP worker thread: run read_prepare there and read GET bodies smaller than this many bytes via read-only mmap of the data file without switching to the CPU executor. Larger bodies are read in the CPU executor. 0 disables this (read_prepare and all reads run in the CPU executor)");
 DEFINE_int32(get_buffer_size, 1 * 1024 * 1024, "Buffer size to use for reading objects for GET requests");
@@ -87,13 +88,21 @@ namespace
 {
     const std::string s3ChangesAmqpVhost = "/";
 
-    // Number of S3 changes (in this process), to make message ids unique
-    std::atomic<uint64_t> s3ChangeCounter{ 0 };
+    // Sequencer in the body of S3 change messages without versioning, replaced by a version when the change is queued
+    // (see SingleFileStorage::FragAction::AddWithVersion)
+    constexpr std::string_view s3ChangeSequencerPlaceholder = "0000000000000000";
+    // After the sequencer (the last value) at the end of the body: closes its string, the object, s3, the record, Records
+    // and the message
+    constexpr std::string_view s3ChangeSequencerSuffix = "\"}}}]}";
 
     int64_t s3ChangeTimeNs()
     {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     }
+
+    // Message id of the next S3 change. Starts at the time (ns since epoch) the process started, so it stays unique
+    // across restarts (with fewer than one change per ns on average)
+    std::atomic<int64_t> nextS3ChangeMessageId{ s3ChangeTimeNs() };
 
     // Event time like S3 event notifications (ISO 8601 with milliseconds, UTC)
     std::string formatEventTime(const int64_t timeNs)
@@ -144,6 +153,11 @@ namespace
         std::string_view accessKey;
         // Client IP of the request
         std::string_view sourceIp;
+        // With versioning: The version of the new object version or delete marker, or a new version (get_next_version)
+        // if a version is deleted (the latest version is the highest one, and a version is deleted after it was
+        // added). Without versioning not set: Taken when the change is queued (ordered like the changes are applied,
+        // see SingleFileStorage::FragAction::AddWithVersion)
+        std::optional<int64_t> sequencer;
     };
 
     // Messages of an S3 change to the AMQP queues, linked to the storage change of the object (stored in the same
@@ -170,20 +184,21 @@ namespace
                 else
                     key += uriEscapeUpper<std::string>(std::string_view(&ch, 1), folly::UriEscapeMode::PATH);
             }
-            nlohmann::json object = { { "key", std::move(key) } };
+            // Ordered (insertion order) JSON, so the sequencer is at the end of the body (see s3ChangeSequencerSuffix)
+            nlohmann::ordered_json object = { { "key", std::move(key) } };
             if (event.size >= 0)
                 object["size"] = event.size;
             if (!event.etag.empty())
                 object["eTag"] = event.etag;
             if (!event.versionId.empty())
                 object["versionId"] = event.versionId;
-            const auto sequencer = fmt::format("{:016X}", timeNs);
-            object["sequencer"] = sequencer;
+            // Last value in the body
+            object["sequencer"] = event.sequencer ? fmt::format("{:016X}", *event.sequencer) : std::string(s3ChangeSequencerPlaceholder);
 
-            // Unique per event: sequencer (not unique by itself) and a counter
             const AmqpServer::ServerMessageProps props = {
                 .contentType = "application/json",
-                .messageId = fmt::format("{}-{}", sequencer, s3ChangeCounter.fetch_add(1, std::memory_order_relaxed)),
+                // Unique per event (same for the queues)
+                .messageId = fmt::format("{:016X}", nextS3ChangeMessageId.fetch_add(1, std::memory_order_relaxed)),
                 .timestamp = static_cast<uint64_t>(timeNs / 1000000000),
                 // For filtering without parsing the body (e.g. via a headers exchange)
                 .headers = { { "eventName", std::string(event.eventName) } },
@@ -192,7 +207,7 @@ namespace
             // configurationId: Name of the queue
             const auto makeBody = [&](const std::string& configurationId)
             {
-                const nlohmann::json record = {
+                const nlohmann::ordered_json record = {
                     { "eventVersion", "2.1" },
                     { "eventSource", "aws:s3" },
                     { "awsRegion", FLAGS_aws_region },
@@ -204,8 +219,8 @@ namespace
                     { "responseElements", { { "x-amz-request-id", "" }, { "x-amz-id-2", "" } } },
                     { "s3", { { "s3SchemaVersion", "1.0" }, { "configurationId", configurationId }, { "bucket", { { "name", bucketName }, { "ownerIdentity", { { "principalId", "" } } }, { "arn", fmt::format("arn:aws:s3:::{}", bucketName) } } }, { "object", object } } }
                 };
-                const nlohmann::json msg = { { "Records", nlohmann::json::array({ record }) } };
-                return msg.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+                const nlohmann::ordered_json msg = { { "Records", nlohmann::ordered_json::array({ record }) } };
+                return msg.dump(-1, ' ', false, nlohmann::ordered_json::error_handler_t::replace);
             };
 
             server = s3ChangesAmqp.server;
@@ -213,7 +228,14 @@ namespace
             auto* tail = &frags;
             for (const auto& queue : s3ChangesAmqp.queues)
             {
-                auto frag = server->prepareLinkedPublish(queue, props, makeBody(queue->name));
+                const auto body = makeBody(queue->name);
+                std::optional<size_t> sequencerPos;
+                if (!event.sequencer)
+                {
+                    assert(body.ends_with(fmt::format("\"sequencer\":\"{}{}", s3ChangeSequencerPlaceholder, s3ChangeSequencerSuffix)));
+                    sequencerPos = body.size() - s3ChangeSequencerSuffix.size() - s3ChangeSequencerPlaceholder.size();
+                }
+                auto frag = server->prepareLinkedPublish(queue, props, body, sequencerPos);
                 if (!frag)
                 {
                     XLOGF(WARN, "Error posting S3 change {} of object {} to AMQP queue {}", event.eventName, event.key, queue->name);
@@ -222,6 +244,13 @@ namespace
                 messages.emplace_back(queue, frag->fn);
                 *tail = std::move(frag);
                 tail = &(*tail)->linked;
+            }
+
+            if (FLAGS_test_delay_after_first_s3_change_prepare_ms > 0)
+            {
+                static std::atomic<bool> firstChange{ true };
+                if (firstChange.exchange(false))
+                    std::this_thread::sleep_for(std::chrono::milliseconds(FLAGS_test_delay_after_first_s3_change_prepare_ms));
             }
         }
 
@@ -5585,14 +5614,16 @@ void S3Handler::finalizeMultipartUpload()
                        std::optional<S3ChangeMessages> changeMessages;
                        if (self->s3ChangesAmqp.server != nullptr)
                        {
+                           const auto withVersion = self->keyInfo.withVersioning() && self->keyInfo.version != 0;
                            changeMessages.emplace(self->s3ChangesAmqp, S3ChangeEvent{ .eventName = "ObjectCreated:CompleteMultipartUpload",
                                                                                       .bucketId = self->keyInfo.bucketId,
                                                                                       .key = self->keyInfo.key,
                                                                                       .size = objectSize,
                                                                                       .etag = fmt::format("{}-{}", folly::hexlify(etagBin), self->multiPartUploadData->parts.size()),
-                                                                                      .versionId = self->keyInfo.withVersioning() && self->keyInfo.version != 0 ? self->sfs().encrypt_id(self->keyInfo.version) : std::string(),
+                                                                                      .versionId = withVersion ? self->sfs().encrypt_id(self->keyInfo.version) : std::string(),
                                                                                       .accessKey = self->requestAccessKey,
-                                                                                      .sourceIp = self->requestSourceIp });
+                                                                                      .sourceIp = self->requestSourceIp,
+                                                                                      .sequencer = withVersion ? std::optional(self->keyInfo.version) : std::nullopt });
                            fragInfoFinalize->linked = changeMessages->link();
                        }
 
@@ -6335,16 +6366,17 @@ void S3Handler::deleteObjects()
 
                            // Messages of the change, linked to the delete (marker)
                            std::optional<S3ChangeMessages> changeMessages;
-                           const auto linkChangeMessages = [&self, &changeMessages, &obj, delNewest](std::string versionId) REQUIRES(self->requestOwner) -> std::unique_ptr<SingleFileStorage::SFragInfo>
+                           const auto linkChangeMessages = [&self, &changeMessages, &obj, delNewest](std::string versionId, const std::optional<int64_t> sequencer) REQUIRES(self->requestOwner) -> std::unique_ptr<SingleFileStorage::SFragInfo>
                            {
                                if (self->s3ChangesAmqp.server == nullptr)
                                    return nullptr;
                                changeMessages.emplace(self->s3ChangesAmqp, S3ChangeEvent{ .eventName = delNewest ? "ObjectRemoved:DeleteMarkerCreated" : "ObjectRemoved:Delete",
-                                                                                          .bucketId = self->keyInfo.bucketId,
-                                                                                          .key = obj.key,
-                                                                                          .versionId = std::move(versionId),
-                                                                                          .accessKey = self->requestAccessKey,
-                                                                                          .sourceIp = self->requestSourceIp });
+                                                                                                       .bucketId = self->keyInfo.bucketId,
+                                                                                                       .key = obj.key,
+                                                                                                       .versionId = std::move(versionId),
+                                                                                                       .accessKey = self->requestAccessKey,
+                                                                                                       .sourceIp = self->requestSourceIp,
+                                                                                                       .sequencer = sequencer });
                                return changeMessages->link();
                            };
 
@@ -6364,7 +6396,7 @@ void S3Handler::deleteObjects()
                                    const auto writePath = make_key(obj.key, self->keyInfo.bucketId, version);
                                    std::string md5sum(1, metadata_tombstone);
                                    res = self->sfs().write(writePath, nullptr, 0, 0, 0, md5sum, false, false, objMatchInfo ? &*objMatchInfo : nullptr,
-                                                           linkChangeMessages(self->sfs().encrypt_id(version)));
+                                                           linkChangeMessages(self->sfs().encrypt_id(version), version));
                                    deleteMarker = true;
                                }
                                else
@@ -6391,7 +6423,10 @@ void S3Handler::deleteObjects()
                                    const auto verRes = self->sfs().read_prepare(currPath, SingleFileStorage::ReadMetaOnly | SingleFileStorage::ReadSkipAddReading);
                                    deleteMarker = verRes.err == 0 && verRes.md5sum.size() == 1 && verRes.md5sum[0] == metadata_tombstone;
                                }
-                               res = self->sfs().del(currPath, SingleFileStorage::DelAction::Del, false, linkChangeMessages(obj.versionId), objMatchInfo ? &*objMatchInfo : nullptr);
+                               // Deleting a version: new version as sequencer (without versioning taken when queued)
+                               res = self->sfs().del(currPath, SingleFileStorage::DelAction::Del, false,
+                                                     linkChangeMessages(obj.versionId, withVersioning && !obj.versionId.empty() ? std::optional(self->sfs().get_next_version()) : std::nullopt),
+                                                     objMatchInfo ? &*objMatchInfo : nullptr);
                                if (withVersioning && objMatchInfo)
                                    deleteMarker = objMatchInfo->isDeleteMarker;
                            }
@@ -6582,12 +6617,18 @@ void S3Handler::deleteObject(proxygen::HTTPMessage& headers, const bool bypassGo
                        {
                            if (self->s3ChangesAmqp.server == nullptr)
                                return nullptr;
+                           // Delete marker: its version. Deleting a version: new version (without versioning taken when
+                           // queued)
+                           std::optional<int64_t> sequencer;
+                           if (withVersionId)
+                               sequencer = delNewest ? self->keyInfo.version : self->sfs().get_next_version();
                            changeMessages.emplace(self->s3ChangesAmqp, S3ChangeEvent{ .eventName = delNewest ? "ObjectRemoved:DeleteMarkerCreated" : "ObjectRemoved:Delete",
-                                                                                      .bucketId = self->keyInfo.bucketId,
-                                                                                      .key = self->keyInfo.key,
-                                                                                      .versionId = withVersionId ? self->sfs().encrypt_id(self->keyInfo.version) : std::string(),
-                                                                                      .accessKey = self->requestAccessKey,
-                                                                                      .sourceIp = self->requestSourceIp });
+                                                                                                   .bucketId = self->keyInfo.bucketId,
+                                                                                                   .key = self->keyInfo.key,
+                                                                                                   .versionId = withVersionId ? self->sfs().encrypt_id(self->keyInfo.version) : std::string(),
+                                                                                                   .accessKey = self->requestAccessKey,
+                                                                                                   .sourceIp = self->requestSourceIp,
+                                                                                                   .sequencer = sequencer });
                            return changeMessages->link();
                        };
 
@@ -8903,7 +8944,8 @@ void S3Handler::finalizePutObject(folly::EventBase* evb, std::shared_ptr<S3Handl
                                                              .etag = folly::hexlify(md5sumBinFromData(md5sum)),
                                                              .versionId = keyInfo.version != 0 ? sfs().encrypt_id(keyInfo.version) : std::string(),
                                                              .accessKey = requestAccessKey,
-                                                             .sourceIp = requestSourceIp });
+                                                             .sourceIp = requestSourceIp,
+                                                             .sequencer = keyInfo.version != 0 ? std::optional(keyInfo.version) : std::nullopt });
     }
 
     auto rc = sfs().write_finalize(writeFn, extents, lastModified, md5sum, false, true, changeMessages ? changeMessages->link() : std::move(addPart), matchInfo.get());
