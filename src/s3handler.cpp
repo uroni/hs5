@@ -341,6 +341,46 @@ std::string hmacSha256Binary(const std::string& key,
     return hmacBinary(ctx.get(), SHA256_DIGEST_LENGTH, key, payload);
 }
 
+// AWS SigV4 signing key of secret key, date (YYYYMMDD), region and service. Cached per thread,
+// as deriving it needs four HMACs
+std::string getSigV4SigningKey(const std::string& secretKey, const std::string_view date,
+                               const std::string_view region, const std::string_view service)
+{
+    struct CacheEntry
+    {
+        std::string secretKey;
+        std::string date;
+        std::string region;
+        std::string service;
+        std::string signingKey;
+    };
+    constexpr size_t cacheSize = 4;
+    thread_local std::array<CacheEntry, cacheSize> cache;
+    thread_local size_t cacheNext = 0;
+
+    for (const auto& entry : cache)
+    {
+        if (!entry.signingKey.empty() && entry.date == date && entry.region == region &&
+            entry.service == service && entry.secretKey.size() == secretKey.size() &&
+            CRYPTO_memcmp(entry.secretKey.data(), secretKey.data(), secretKey.size()) == 0)
+            return entry.signingKey;
+    }
+
+    const auto dateKey = hmacSha256Binary("AWS4" + secretKey, std::string(date));
+    const auto dateRegionKey = hmacSha256Binary(dateKey, std::string(region));
+    const auto dateRegionServiceKey = hmacSha256Binary(dateRegionKey, std::string(service));
+    auto signingKey = hmacSha256Binary(dateRegionServiceKey, "aws4_request");
+
+    auto& entry = cache[cacheNext];
+    cacheNext = (cacheNext + 1) % cacheSize;
+    entry.secretKey = secretKey;
+    entry.date = date;
+    entry.region = region;
+    entry.service = service;
+    entry.signingKey = signingKey;
+    return signingKey;
+}
+
 const size_t SHA1_DIGEST_LENGTH = 20;
 constexpr size_t uploadIdNonceSize = 8;
 
@@ -349,6 +389,42 @@ std::string hmacSha1Binary(const std::string& key,
 {
     thread_local const auto ctx = newHmacCtx("SHA1");
     return hmacBinary(ctx.get(), SHA1_DIGEST_LENGTH, key, payload);
+}
+
+// Parses YYYYMMDDTHHMMSSZ (like std::get_time with "%Y%m%dT%H%M%SZ", but faster). Returns false if it has another format
+bool parseIsoBasicDateTime(const std::string_view str, std::tm& t)
+{
+    if (str.size() != 16 || str[8] != 'T' || str[15] != 'Z')
+        return false;
+
+    int vals[6];
+    const size_t offsets[6] = { 0, 4, 6, 9, 11, 13 };
+    const size_t lens[6] = { 4, 2, 2, 2, 2, 2 };
+    for (size_t i = 0; i < 6; ++i)
+    {
+        int val = 0;
+        for (size_t j = offsets[i]; j < offsets[i] + lens[i]; ++j)
+        {
+            const auto ch = str[j];
+            if (ch < '0' || ch > '9')
+                return false;
+            val = val * 10 + (ch - '0');
+        }
+        vals[i] = val;
+    }
+
+    if (vals[1] < 1 || vals[1] > 12 || vals[2] < 1 || vals[2] > 31 ||
+        vals[3] > 23 || vals[4] > 59 || vals[5] > 60)
+        return false;
+
+    t = {};
+    t.tm_year = vals[0] - 1900;
+    t.tm_mon = vals[1] - 1;
+    t.tm_mday = vals[2];
+    t.tm_hour = vals[3];
+    t.tm_min = vals[4];
+    t.tm_sec = vals[5];
+    return true;
 }
 
 std::string getDate(const std::tm& final_tm)
@@ -821,6 +897,7 @@ std::optional<std::string> checkSigImpl(
         return std::nullopt;
 
     std::string canonicalHeaders;
+    canonicalHeaders.reserve(signedHeaders.size() + signedHeadersVec.size() * 40);
     std::optional<folly::Range<const char*>> prevSignedHeader;
     bool hasHost = false;
     std::string usedHost;
@@ -830,7 +907,7 @@ std::optional<std::string> checkSigImpl(
         {
             return std::nullopt;
         }
-        auto fullVal = headers.getHeaders().getSingleOrEmpty(signedHeader);
+        const auto& fullVal = headers.getHeaders().getSingleOrEmpty(signedHeader);
         auto val = folly::trimWhitespace(fullVal);
         if (signedHeader == "host" && !val.empty())
         {
@@ -839,7 +916,10 @@ std::optional<std::string> checkSigImpl(
                 val = FLAGS_host_override;
             usedHost = val;
         }
-        canonicalHeaders += folly::sformat("{}:{}\n", signedHeader, val);
+        canonicalHeaders.append(signedHeader.data(), signedHeader.size());
+        canonicalHeaders += ':';
+        canonicalHeaders.append(val.data(), val.size());
+        canonicalHeaders += '\n';
         prevSignedHeader = signedHeader;
     }
 
@@ -892,10 +972,11 @@ std::optional<std::string> checkSigImpl(
         }
     }
 
-    const auto canonicalRequest = folly::sformat(
-        "{}\n{}\n{}\n{}\n{}\n{}", headers.getMethodString(),
-        headers.getPathAsStringPiece(), canonicalParamStr, canonicalHeaders,
-        signedHeaders, presignedRequest ? unsigned_payload : (payload.empty() ? (emptyPayload.empty() ? unsigned_payload : emptyPayload) : payload));
+    const std::string_view canonicalPayload = presignedRequest ? std::string_view(unsigned_payload) : (payload.empty() ? (emptyPayload.empty() ? std::string_view(unsigned_payload) : std::string_view(emptyPayload)) : payload);
+    const auto canonicalRequest = fmt::format(
+        "{}\n{}\n{}\n{}\n{}\n{}", std::string_view(headers.getMethodString()),
+        std::string_view(headers.getPathAsStringPiece()), canonicalParamStr, canonicalHeaders,
+        std::string_view(signedHeaders), canonicalPayload);
 
     const auto hashedCanonicalRequest = hashSha256Hex(canonicalRequest);
     if (requestDateTime.empty())
@@ -913,8 +994,11 @@ std::optional<std::string> checkSigImpl(
         return std::nullopt;
 
     std::tm t = {};
-    std::istringstream ss(requestDateTime);
-    ss >> std::get_time(&t, "%Y%m%dT%H%M%SZ");
+    if (!parseIsoBasicDateTime(requestDateTime, t))
+    {
+        std::istringstream ss(requestDateTime);
+        ss >> std::get_time(&t, "%Y%m%dT%H%M%SZ");
+    }
     struct tm tm = t;
     const auto requestTime = timegm(&tm);
     const auto currTime = std::time(nullptr);
@@ -938,23 +1022,20 @@ std::optional<std::string> checkSigImpl(
             return std::nullopt;
     }
 
-    const auto stringToSign = folly::sformat(
+    const auto stringToSign = fmt::format(
         "{}\n{}\n{}/{}/{}/{}\n{}", alg_name, requestDateTime,
-        credentialScopeToks[1], credentialScopeToks[2], credentialScopeToks[3],
-        credentialScopeToks[4], hashedCanonicalRequest);
+        std::string_view(credentialScopeToks[1]), std::string_view(credentialScopeToks[2]), std::string_view(credentialScopeToks[3]),
+        std::string_view(credentialScopeToks[4]), hashedCanonicalRequest);
 
     if (stringToSignHeaderOutput)
     {
-        *stringToSignHeaderOutput = folly::sformat(
+        *stringToSignHeaderOutput = fmt::format(
             "{}\n{}/{}/{}/{}\n", requestDateTime,
-            credentialScopeToks[1], credentialScopeToks[2], credentialScopeToks[3],
-            credentialScopeToks[4]);
+            std::string_view(credentialScopeToks[1]), std::string_view(credentialScopeToks[2]), std::string_view(credentialScopeToks[3]),
+            std::string_view(credentialScopeToks[4]));
     }
 
-    const auto dateKey = hmacSha256Binary("AWS4" + secretKey, getDate(t));
-    const auto dateRegionKey = hmacSha256Binary(dateKey, credentialScopeToks[2].toString());
-    const auto dateRegionServiceKey = hmacSha256Binary(dateRegionKey, credentialScopeToks[3].toString());
-    const auto signingKey = hmacSha256Binary(dateRegionServiceKey, "aws4_request");
+    const auto signingKey = getSigV4SigningKey(secretKey, getDate(t), credentialScopeToks[2], credentialScopeToks[3]);
 
     if (signingKeyOutput)
     {
