@@ -55,6 +55,8 @@ DEFINE_bool(wal_write_thread, true, "Use a separate thread for WAL file data wri
 DEFINE_bool(preallocate_data, true, "Preallocate data file space to improve performance and fragmentation");
 DEFINE_int32(test_read_prepare_delay_ms, 0, "Sleep in read_prepare between looking up and registering a read (for testing)");
 DEFINE_int64(trim_freespace_size, 1 * 1024 * 1024, "If more than this amount of free space is continuouly in the data file, free it up by punching holes (in bytes)");
+DEFINE_bool(data_sync_thread, true, "With WAL: Sync the data file in a separate thread before committing items referencing written data, instead of syncing it on each WAL commit (in the commit thread), so commits of other items do not wait for the data sync");
+DEFINE_int32(test_data_sync_delay_ms, 0, "Sleep in the data sync thread before syncing the data file (for testing)");
 DEFINE_bool(data_start_writeback, false, "Start writeback of data written to the data file right away (sync_file_range), so syncing it on commit has less to write");
 DEFINE_bool(wal_commit_sync, true, "Sync the WAL file on each commit. Without it, commits are written to the OS (they survive a crash of the process, but the commits of up to the last second can be lost on an OS crash or power loss). The WAL is still synced at least every second and before full index commits");
 DEFINE_int64(commit_max_defer_ms, 10, "Max time a requested commit is deferred while modifications are queued (to commit them together), in ms");
@@ -1428,6 +1430,15 @@ SingleFileStorage::~SingleFileStorage()
         trim_queue_cond.notify_all();
     }
 
+    if (data_sync_thread.joinable())
+    {
+        {
+            std::scoped_lock lock(mutex);
+            data_sync_thread.request_stop();
+        }
+        data_sync_thread.join();
+    }
+
     if (commit_thread_h.joinable())
     {
         {
@@ -2130,7 +2141,7 @@ SingleFileStorage::WritePrepareResult SingleFileStorage::write_prepare(const std
     return WritePrepareResult{ 0, extents };
 }
 
-int SingleFileStorage::write_ext(const Ext& ext, const char* data, size_t data_size, const bool complete_obj)
+int SingleFileStorage::write_ext(const Ext& ext, const char* data, size_t data_size, const bool complete_obj, bool* data_file_written)
 {
     std::shared_lock copy_lock(data_file_copy_mutex);
 
@@ -2201,6 +2212,9 @@ int SingleFileStorage::write_ext(const Ext& ext, const char* data, size_t data_s
     if (wal_file && !walWrite && wal_write_data >= 0)
         data_file_dirty = true;
 
+    if (data_file_written && !walWrite)
+        *data_file_written = true;
+
     if (!walWriteThread && FLAGS_data_start_writeback)
         sel_data_file->startWriteback(ext.data_file_offset, data_size);
 
@@ -2218,8 +2232,12 @@ int SingleFileStorage::write_ext(const Ext& ext, const char* data, size_t data_s
 }
 
 int SingleFileStorage::write_finalize(const std::string& fn, const std::vector<Ext>& extents, int64_t last_modified, const std::string_view md5sum,
-                                      bool no_del_old, bool is_fragment, std::unique_ptr<SFragInfo> linked, MatchInfo* match_info)
+                                      bool no_del_old, bool is_fragment, std::unique_ptr<SFragInfo> linked, MatchInfo* match_info,
+                                      const bool data_file_written, int64_t* data_sync_seq)
 {
+    if (data_sync_seq)
+        *data_sync_seq = 0;
+
     SCommitInfo commit_info;
     std::unique_lock commit_done_lock(commit_info.commit_done_mutex, std::defer_lock);
 
@@ -2249,15 +2267,35 @@ int SingleFileStorage::write_finalize(const std::string& fn, const std::vector<E
         curr_frag.commit_info = &commit_info;
 
     incr_commit_item(fn);
-    queue_linked(curr_frag);
-
-    commit_queue.push_back(std::move(curr_frag));
 
     if (is_defragging)
     {
         defrag_skip_items.insert(fn);
     }
-    cond.notify_all();
+
+    if (data_sync_enabled && data_file_written && curr_frag.len > 0)
+    {
+        // The caller has to commit after the staged item (with match info, waiting for the commit thread below)
+        if (!match_info && data_sync_seq == nullptr)
+        {
+            XLOGF(FATAL, "write_finalize of {} with data in the data file without data_sync_seq", decompress_filename(fn));
+            abort();
+        }
+
+        const auto seq = stage_data_sync(std::move(curr_frag));
+
+        if (data_sync_seq)
+            *data_sync_seq = seq;
+
+        if (!match_info)
+            return 0;
+    }
+    else
+    {
+        queue_linked(curr_frag);
+        commit_queue.push_back(std::move(curr_frag));
+        cond.notify_all();
+    }
 
     if (match_info)
     {
@@ -2472,15 +2510,24 @@ int SingleFileStorage::write_int(const std::string& fn, const char* data,
         curr_frag.commit_info = &commit_info;
 
     incr_commit_item(cfn);
-    queue_linked(curr_frag);
-
-    commit_queue.push_back(std::move(curr_frag));
 
     if (is_defragging)
     {
         defrag_skip_items.insert(cfn);
     }
-    cond.notify_all();
+
+    if (data_sync_enabled && curr_frag.len > 0)
+    {
+        // Data written to the data file would have to be committed after the data sync (see write_finalize)
+        XLOGF(FATAL, "write_int of {} with data is not supported with the data sync thread", cfn);
+        abort();
+    }
+    else
+    {
+        queue_linked(curr_frag);
+        commit_queue.push_back(std::move(curr_frag));
+        cond.notify_all();
+    }
 
     if (match_info)
     {
@@ -2679,8 +2726,7 @@ SingleFileStorage::ReadPrepareResult SingleFileStorage::read_prepare(const std::
             wait_startup_finished(lock);
             wait_queue(lock, false, false);
 
-            commit_queue.push_back(std::move(curr_frag));
-            cond.notify_all();
+            queue_read(std::move(curr_frag));
         }
 
         commit_info.commit_done.wait(commit_done_lock);
@@ -2784,8 +2830,7 @@ SingleFileStorage::ReadPrepareResult SingleFileStorage::check_existence(const st
             std::unique_lock lock(mutex);
             wait_startup_finished(lock);
 
-            commit_queue.push_back(std::move(curr_frag));
-            cond.notify_all();
+            queue_read(std::move(curr_frag));
         }
         commit_info.commit_done.wait(commit_done_lock);
 
@@ -3118,7 +3163,7 @@ bool SingleFileStorage::restore_old(const std::string& fn)
     return true;
 }
 
-bool SingleFileStorage::commit(bool background_queue, int64_t transid, int64_t disk_id, const bool pre_sync)
+bool SingleFileStorage::commit(bool background_queue, int64_t transid, int64_t disk_id, const bool pre_sync, const int64_t data_sync_seq)
 {
     if (is_dead)
     {
@@ -3175,17 +3220,21 @@ bool SingleFileStorage::commit(bool background_queue, int64_t transid, int64_t d
         if (is_dead)
             return false;
 
+        if (pre_sync)
+            mdb_curr_sync = false;
+
         if (background_queue)
         {
             commit_background_queue.push_back(std::move(frag_info));
+        }
+        else if (const auto seq = resolve_data_sync_seq(data_sync_seq); seq > data_sync_released_seq)
+        {
+            data_sync_commits.emplace(seq, std::move(frag_info));
         }
         else
         {
             commit_queue.push_back(std::move(frag_info));
         }
-
-        if (pre_sync)
-            mdb_curr_sync = false;
 
         cond.notify_all();
     }
@@ -3195,7 +3244,7 @@ bool SingleFileStorage::commit(bool background_queue, int64_t transid, int64_t d
     return commit_info.commit_errors == 0;
 }
 
-void SingleFileStorage::commit_async(folly::Function<void(int64_t commit_errors)> callback)
+void SingleFileStorage::commit_async(folly::Function<void(int64_t commit_errors)> callback, const int64_t data_sync_seq)
 {
     if (is_dead)
     {
@@ -3215,8 +3264,100 @@ void SingleFileStorage::commit_async(folly::Function<void(int64_t commit_errors)
     // Owned by the commit thread now (see finish_commit_info)
     frag_info.commit_info = commit_info.release();
 
+    if (const auto seq = resolve_data_sync_seq(data_sync_seq); seq > data_sync_released_seq)
+    {
+        data_sync_commits.emplace(seq, std::move(frag_info));
+        return;
+    }
+
     commit_queue.push_back(std::move(frag_info));
     cond.notify_all();
+}
+
+int64_t SingleFileStorage::stage_data_sync(SFragInfo frag_info)
+{
+    const auto seq = ++data_sync_seq;
+    data_sync_queue.push_back(DataSyncItem{ .frag_info = std::move(frag_info), .seq = seq });
+    data_sync_cond.notify_all();
+    return seq;
+}
+
+int64_t SingleFileStorage::resolve_data_sync_seq(const int64_t data_sync_seq)
+{
+    return data_sync_seq == data_sync_seq_all ? this->data_sync_seq : data_sync_seq;
+}
+
+void SingleFileStorage::queue_read(SFragInfo frag_info)
+{
+    if (data_sync_seq > data_sync_released_seq)
+    {
+        // Read after the staged items are queued for commit, so it sees them
+        data_sync_commits.emplace(data_sync_seq, std::move(frag_info));
+        return;
+    }
+
+    commit_queue.push_back(std::move(frag_info));
+    cond.notify_all();
+}
+
+void SingleFileStorage::run_data_sync_thread(std::stop_token st)
+{
+    folly::setThreadName("data sync");
+
+    std::unique_lock lock(mutex);
+    while (true)
+    {
+        data_sync_cond.wait(lock, st, [this]()
+                            { return !data_sync_queue.empty(); });
+
+        // On stop, the queue is processed until empty (callers wait for it)
+        if (data_sync_queue.empty())
+            break;
+
+        auto items = std::move(data_sync_queue);
+        data_sync_queue.clear();
+
+        lock.unlock();
+
+        if (FLAGS_test_data_sync_delay_ms > 0)
+            std::this_thread::sleep_for(std::chrono::milliseconds(FLAGS_test_data_sync_delay_ms));
+
+        int64_t errors = 0;
+
+        if (!no_sync && data_file.fsyncNoInt() != 0)
+        {
+            XLOG(ERR) << "Failed to sync data file " << data_file_path << ". " << folly::errnoStr(errno);
+            ++errors;
+        }
+
+        if (!no_sync && new_data_file && new_data_file.fsyncNoInt() != 0)
+        {
+            XLOG(ERR) << "Failed to sync new data file " << (data_file_path.parent_path() / "new_data") << ". " << folly::errnoStr(errno);
+            ++errors;
+        }
+
+        lock.lock();
+
+        // Before the released items, so they are committed with the errors
+        data_sync_errors += errors;
+
+        for (auto& item : items)
+        {
+            queue_linked(item.frag_info);
+            commit_queue.push_back(std::move(item.frag_info));
+        }
+
+        // Commits of the released items after them
+        data_sync_released_seq = items.back().seq;
+        while (!data_sync_commits.empty() && data_sync_commits.begin()->first <= data_sync_released_seq)
+        {
+            // Commits, reads and EmptyQueue (without linked frag infos)
+            assert(!data_sync_commits.begin()->second.linked);
+            commit_queue.push_back(std::move(data_sync_commits.begin()->second));
+            data_sync_commits.erase(data_sync_commits.begin());
+        }
+        cond.notify_all();
+    }
 }
 
 void SingleFileStorage::finish_commit_info(SCommitInfo* commit_info, const int64_t commit_errors)
@@ -3255,6 +3396,11 @@ bool SingleFileStorage::empty_queue(bool background_queue)
         if (background_queue)
         {
             commit_background_queue.push_back(std::move(frag_info));
+        }
+        else if (data_sync_seq > data_sync_released_seq)
+        {
+            // After the items staged for the data sync
+            data_sync_commits.emplace(data_sync_seq, std::move(frag_info));
         }
         else
         {
@@ -7630,6 +7776,9 @@ void SingleFileStorage::operator()()
         }
         //}
 
+        // Data sync errors of items queued after them (by the data sync thread)
+        commit_errors += std::exchange(data_sync_errors, 0);
+
         if (frag_info.action == FragAction::Commit && is_defragging)
         {
             XLOG(INFO) << "Waiting for defrag to restart before commiting...";
@@ -7733,7 +7882,8 @@ void SingleFileStorage::operator()()
             ++commit_errors;
         }
 
-        if (!wal_needs_data_sync && !from_startup_wal && !linked_in_wal && has_data_ext(frag_info))
+        // With the data sync thread, items are queued after their data is synced
+        if (!data_sync_enabled && !wal_needs_data_sync && !from_startup_wal && !linked_in_wal && has_data_ext(frag_info))
             wal_needs_data_sync = true;
 
         // Linked frag infos are serialized with the frag info in the WAL (and not written to it themselves)
@@ -9953,10 +10103,20 @@ bool SingleFileStorage::start_thread(int64_t transid)
         data_file_alloc_end = (std::max)(data_file_max_size, data_file_offset_end);
     }
 
+    // Not with manual commit: Modifications are visible (read from the commit queue) before they are committed. Set
+    // before starting the threads using it
+    data_sync_enabled = FLAGS_data_sync_thread && wal_file && wal_write_meta && wal_write_data >= 0 && !manual_commit;
+
     commit_thread_h = std::thread([this]()
                                   {
 		folly::setThreadName("Idx db writer");
 		(*this)(); });
+
+    if (data_sync_enabled)
+    {
+        data_sync_thread = std::jthread([this](std::stop_token st)
+                                        { this->run_data_sync_thread(st); });
+    }
 
     return true;
 }

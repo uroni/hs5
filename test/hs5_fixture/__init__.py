@@ -142,6 +142,9 @@ class Hs5Runner:
         if os.environ.get("ENABLE_WAL_WRITE_META") == "0":
             self.args.append("--nowal_write_meta")
 
+        if os.environ.get("DATA_SYNC_THREAD") == "0":
+            self.args.append("--nodata_sync_thread")
+
         if perf:
             self.args.append("--logging")
             self.args.append("WARN")
@@ -608,6 +611,33 @@ def hs5_get_prepare_delay(tmpdir: Path, testrun_uid: str):
         data_file_size_limit_mb=100,
         testrun_uid=testrun_uid,
         extra_args=["--test_delay_get_prepare_ms=1000"],
+    )
+    yield runner
+    runner.stop(cleanup=True, kill=False)
+    try:
+        rmtree(loc)
+    except:
+        pass
+
+
+DATA_SYNC_DELAY_MS = 500
+
+
+@pytest.fixture
+def hs5_data_sync_delay(tmpdir: Path, testrun_uid: str):
+    """With WAL (items referencing written data are committed after the data sync thread synced the data file) and
+    a delayed data sync"""
+    loc = tmpdir / uuid.uuid4().hex
+    loc.mkdir()
+    runner = Hs5Runner(
+        loc,
+        data_file_size_limit_mb=100,
+        testrun_uid=testrun_uid,
+        extra_args=[
+            "--index_wal_path",
+            ".",
+            f"--test_data_sync_delay_ms={DATA_SYNC_DELAY_MS}",
+        ],
     )
     yield runner
     runner.stop(cleanup=True, kill=False)

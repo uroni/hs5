@@ -229,6 +229,17 @@ jobs:
           report-title: Test Report (WAL metadata only)
           custom-arguments: -p no:sugar -p no:threadexception --benchmark-skip test --timeout=300 -n auto
 
+      - name: Run tests with WAL (metadata only) without data sync thread
+        uses: pavelzw/pytest-action@v2
+        if: matrix.variant == 'debug' && !cancelled()
+        env:
+          ENABLE_WAL: "1"
+          DATA_SYNC_THREAD: "0"
+        with:
+          emoji: false
+          report-title: Test Report (WAL metadata only, no data sync thread)
+          custom-arguments: -p no:sugar -p no:threadexception --benchmark-skip test --timeout=300 -n auto
+
       - name: Run tests with WAL (metadata and all data)
         uses: pavelzw/pytest-action@v2
         if: matrix.variant == 'debug' && !cancelled()

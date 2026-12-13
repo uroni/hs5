@@ -318,6 +318,7 @@ int KeyStore::prepareValue(const int64_t bucketId, const std::string& key, const
             return EIO;
 
         prepared.extents = std::move(stream.extents);
+        prepared.dataFileWritten = stream.dataFileWritten;
         stream.extents.clear();
         return 0;
     }
@@ -331,7 +332,7 @@ int KeyStore::prepareValue(const int64_t bucketId, const std::string& key, const
         return res.err;
 
     prepared.extents = std::move(res.extents);
-    return writeToExtents(sfs, prepared.extents, 0, value.data.data(), value.data.size());
+    return writeToExtents(sfs, prepared.extents, 0, value.data.data(), value.data.size(), prepared.dataFileWritten);
 }
 
 int KeyStore::deleteVersion(const int64_t bucketId, const std::string& key, const int64_t version, const bool requireExisting, bool& deleted)

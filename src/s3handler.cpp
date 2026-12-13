@@ -5839,10 +5839,11 @@ void S3Handler::finalizeMultipartUpload()
                    });
 }
 
-bool S3Handler::commitStorage(SingleFileStorage& sfs, const bool wait, const bool manualCommit)
+bool S3Handler::commitStorage(SingleFileStorage& sfs, const bool wait, const bool manualCommit, const int64_t dataSyncSeq)
 {
     // On shutdown (wait), delayed commits may have been started if any modification is committed manually
     const bool isManualCommit = wait ? sfs.get_manual_commit() : (sfs.get_auto_manual_commit() || manualCommit);
+
     if (isManualCommit && FLAGS_commit_after_ms > 0)
     {
         static std::mutex mutex;
@@ -5911,7 +5912,7 @@ bool S3Handler::commitStorage(SingleFileStorage& sfs, const bool wait, const boo
     else if (!isManualCommit || wait)
     {
         // Without manual commit, or committing on shutdown with manual commit without delayed commits
-        const bool b = sfs.commit(false, -1, FLAGS_pre_sync_commit);
+        const bool b = sfs.commit(false, -1, 0, FLAGS_pre_sync_commit, dataSyncSeq);
 
         if (!b)
         {
@@ -5925,7 +5926,8 @@ bool S3Handler::commitStorage(SingleFileStorage& sfs, const bool wait, const boo
 
 bool S3Handler::commit()
 {
-    return commitStorage(sfs());
+    // Used after modifications not staged for the data sync (see finalizePutObject)
+    return commitStorage(sfs(), false, false, 0);
 }
 
 bool S3Handler::deleteBucketCounters(SingleFileStorage& sfs, const int64_t bucketId)
@@ -8972,7 +8974,7 @@ void S3Handler::onBodyCPU(folly::EventBase* evb, std::shared_ptr<S3Handler> self
             int64_t wlen = std::min(static_cast<int64_t>(data_size), curr_ext.len);
             const bool complete_obj = extents.size() == 1 && extents[0].len == wlen;
 
-            auto rc = sfs().write_ext(curr_ext, reinterpret_cast<const char*>(data), wlen, complete_obj);
+            auto rc = sfs().write_ext(curr_ext, reinterpret_cast<const char*>(data), wlen, complete_obj, &extentsDataFileWritten);
             if (rc != 0)
             {
                 sfs().free_extents(extents);
@@ -9169,7 +9171,12 @@ void S3Handler::finalizePutObject(folly::EventBase* evb, std::shared_ptr<S3Handl
                                                              .sequencer = keyInfo.version != 0 ? std::optional(keyInfo.version) : std::nullopt });
     }
 
-    auto rc = sfs().write_finalize(writeFn, extents, lastModified, md5sum, false, true, changeMessages ? changeMessages->link() : std::move(addPart), matchInfo.get());
+    // Without manual commit (see commitStorage), don't wait for the commit (and the data sync) in this thread: the
+    // commit thread continues with the response
+    const bool asyncCommit = !sfs().get_auto_manual_commit() && !FLAGS_pre_sync_commit;
+    int64_t dataSyncSeq = 0;
+    auto rc = sfs().write_finalize(writeFn, extents, lastModified, md5sum, false, true, changeMessages ? changeMessages->link() : std::move(addPart), matchInfo.get(),
+                                   extentsDataFileWritten, &dataSyncSeq);
 
     if (rc != 0)
     {
@@ -9291,9 +9298,7 @@ void S3Handler::finalizePutObject(folly::EventBase* evb, std::shared_ptr<S3Handl
                 resp.sendWithEOM(); });
     };
 
-    // Without manual commit (see commitStorage), don't wait for the commit in this thread: the commit thread
-    // continues with the response
-    if (!sfs().get_auto_manual_commit() && !FLAGS_pre_sync_commit)
+    if (asyncCommit)
     {
         releaseRequestOwner();
         sfs().commit_async([self, finish = std::move(finish)](const int64_t commitErrors) NO_THREAD_SAFETY_ANALYSIS mutable
@@ -9301,11 +9306,11 @@ void S3Handler::finalizePutObject(folly::EventBase* evb, std::shared_ptr<S3Handl
                                // In the commit thread (or this thread if the storage is dead), which must not wait for
                                // anything (e.g. the storage)
                                self->takeRequestOwner();
-                               finish(commitErrors == 0); });
+                               finish(commitErrors == 0); }, dataSyncSeq);
         return;
     }
 
-    finish(commit());
+    finish(commitStorage(sfs(), false, false, dataSyncSeq));
 }
 
 bool S3Handler::bodyInHttpThread()
@@ -10493,7 +10498,7 @@ void S3Handler::copyObject(folly::EventBase* evb, std::shared_ptr<S3Handler> sel
             const int64_t wlen = std::min(static_cast<int64_t>(writeRemaining), curr_ext.len);
             const bool complete_obj = extents.size() == 1 && extents[0].len == wlen;
 
-            const auto rc = sfs().write_ext(curr_ext, bufPtr, wlen, complete_obj);
+            const auto rc = sfs().write_ext(curr_ext, bufPtr, wlen, complete_obj, &extentsDataFileWritten);
             if (rc != 0)
             {
                 XLOGF(WARN, "Error obj {} code {}. Writing ext {} len {} failed", keyInfo.key, rc, curr_ext.obj_offset, curr_ext.len);

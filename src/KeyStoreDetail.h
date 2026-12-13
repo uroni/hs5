@@ -293,7 +293,7 @@ namespace kvdetail
 
     // Writes data at offset of an object to its extents
     inline int writeToExtents(SingleFileStorage& sfs, const std::vector<SingleFileStorage::Ext>& extents, const size_t offset,
-                              const char* data, const size_t len)
+                              const char* data, const size_t len, bool& dataFileWritten)
     {
         size_t pos = 0;
         while (pos < len)
@@ -310,7 +310,7 @@ namespace kvdetail
             const SingleFileStorage::Ext currExt(currOffset, it->data_file_offset + extOffset, it->len - extOffset);
             const auto wlen = std::min(static_cast<int64_t>(len - pos), currExt.len);
             const bool completeObj = extents.size() == 1 && extents[0].len == wlen;
-            const auto rc = sfs.write_ext(currExt, data + pos, static_cast<size_t>(wlen), completeObj);
+            const auto rc = sfs.write_ext(currExt, data + pos, static_cast<size_t>(wlen), completeObj, &dataFileWritten);
             if (rc != 0)
                 return rc;
             pos += static_cast<size_t>(wlen);
@@ -874,7 +874,7 @@ public:
         if (md5Ctx.ctx != nullptr)
             EVP_DigestUpdate(md5Ctx.ctx, data.data(), data.size());
 
-        const auto rc = writeToExtents(sfs, extents, offset, data.data(), data.size());
+        const auto rc = writeToExtents(sfs, extents, offset, data.data(), data.size(), dataFileWritten);
         if (rc != 0)
         {
             XLOGF(WARN, "Writing streamed Redis value failed: {}", rc);
@@ -912,6 +912,8 @@ public:
     bool finished GUARDED_BY(writer) = false;
     // Moved out when the value is written as object
     std::vector<SingleFileStorage::Ext> extents GUARDED_BY(writer);
+    // Data of the extents was written to the data file (see SingleFileStorage::write_ext)
+    bool dataFileWritten GUARDED_BY(writer) = false;
     // Binary MD5 of the value (empty with disable_md5_etag)
     std::string md5sum GUARDED_BY(writer);
 
@@ -943,7 +945,9 @@ public:
     int add(const std::string& fn, SingleFileStorage::MatchInfo* matchInfo)
     {
         const auto lastModified = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-        const auto rc = sfs.write_finalize(fn, extents, lastModified, metadata, false, true, nullptr, matchInfo);
+        // Committed with the next commit (waiting for all items staged for the data sync)
+        int64_t dataSyncSeq;
+        const auto rc = sfs.write_finalize(fn, extents, lastModified, metadata, false, true, nullptr, matchInfo, dataFileWritten, &dataSyncSeq);
         if (rc == 0 && matchInfo && !matchInfo->match)
             return 0;
         extents.clear();
@@ -951,6 +955,8 @@ public:
     }
 
     std::vector<SingleFileStorage::Ext> extents;
+    // Data of the extents was written to the data file (see SingleFileStorage::write_ext)
+    bool dataFileWritten = false;
     std::string metadata;
 
 private:

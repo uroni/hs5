@@ -293,10 +293,14 @@ public:
 
     WritePrepareResult write_prepare(const std::string& fn, size_t data_size);
 
-    int write_ext(const Ext& ext, const char* data, size_t data_size, const bool complete_obj);
+    int write_ext(const Ext& ext, const char* data, size_t data_size, const bool complete_obj, bool* data_file_written = nullptr);
 
     int write_finalize(const std::string& fn, const std::vector<Ext>& extents, int64_t last_modified, const std::string_view md5sum,
-                       bool no_del_old, bool is_fragment, std::unique_ptr<SFragInfo> linked = nullptr, MatchInfo* match_info = nullptr);
+                       bool no_del_old, bool is_fragment, std::unique_ptr<SFragInfo> linked = nullptr, MatchInfo* match_info = nullptr,
+                       bool data_file_written = true, int64_t* data_sync_seq = nullptr);
+
+    // data_sync_seq of commit/commit_async: all items staged for the data sync so far
+    static constexpr int64_t data_sync_seq_all = -1;
 
     int write(const std::string& fn,
               const char* data, size_t data_size, const size_t data_alloc_size,
@@ -358,12 +362,12 @@ public:
         return commit(background_queue, transid, 0, pre_sync);
     }
 
-    bool commit(bool background_queue, int64_t transid, int64_t disk_id, const bool pre_sync);
+    bool commit(bool background_queue, int64_t transid, int64_t disk_id, const bool pre_sync, int64_t data_sync_seq = data_sync_seq_all);
 
     // Like commit(false, -1, false), but does not wait for the commit. Calls callback with the number of commit
     // errors (0 on success) in the commit thread after the commit, so it must not wait for the commit thread (e.g.
-    // by using this storage). If the storage is dead, callback is called with an error in the calling thread
-    void commit_async(folly::Function<void(int64_t commit_errors)> callback);
+    // by using this storage). If the storage is dead, callback is called with an error in the calling thread.
+    void commit_async(folly::Function<void(int64_t commit_errors)> callback, int64_t data_sync_seq = data_sync_seq_all);
 
     // Whether write_finalize of fn without match info would (most likely) not wait: the commit queue is not close
     // to being throttled (see wait_queue) and fn is not being defragmented
@@ -764,6 +768,14 @@ private:
 
     void run_trim_thread();
     void run_prealloc_thread(std::stop_token st);
+    void run_data_sync_thread(std::stop_token st);
+    // Queues the item for commit after the next data sync. Returns its sequence number. Requires mutex locked
+    int64_t stage_data_sync(SFragInfo frag_info);
+    // Resolves data_sync_seq_all. Requires mutex locked
+    int64_t resolve_data_sync_seq(int64_t data_sync_seq);
+    // Queues a frag info reading a commit item in the commit thread, after the items staged for the data sync.
+    // Requires mutex locked
+    void queue_read(SFragInfo frag_info);
     void request_prealloc(int64_t size);
 
     bool has_commit_item(const FragAction action);
@@ -1141,6 +1153,26 @@ private:
     std::condition_variable_any prealloc_cond;
     int64_t prealloc_target = 0;
     std::jthread prealloc_thread;
+
+    // Sync the data file in a separate thread before committing items referencing written data (only with WAL),
+    // instead of syncing the data file on WAL commits in the commit thread
+    bool data_sync_enabled = false;
+    struct DataSyncItem
+    {
+        SFragInfo frag_info;
+        int64_t seq;
+    };
+    // Protected by mutex
+    std::deque<DataSyncItem> data_sync_queue;
+    // Sequence number of the last staged item and the last one queued for commit. Protected by mutex
+    int64_t data_sync_seq = 0;
+    int64_t data_sync_released_seq = 0;
+    // Commits (commit_async) waiting for the staged item with the sequence number. Protected by mutex
+    std::multimap<int64_t, SFragInfo> data_sync_commits;
+    std::condition_variable_any data_sync_cond;
+    std::jthread data_sync_thread;
+    // Errors syncing the data file, added to the errors of the next commit. Protected by mutex
+    int64_t data_sync_errors = 0;
 };
 
 class ScopedSFSRef

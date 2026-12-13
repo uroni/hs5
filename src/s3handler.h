@@ -395,7 +395,9 @@ public:
     // With wait, commits pending modifications on shutdown: Wakes up delayed commits (manual commit with
     // commit_after_ms) and waits for them to finish, or commits (manual commit without commit_after_ms). Call before
     // destroying the storage, after stopping everything that modifies it
-    static bool commitStorage(SingleFileStorage& sfs, const bool wait = false, const bool manualCommit = false);
+    // dataSyncSeq: see SingleFileStorage::commit
+    static bool commitStorage(SingleFileStorage& sfs, const bool wait = false, const bool manualCommit = false,
+                              const int64_t dataSyncSeq = SingleFileStorage::data_sync_seq_all);
 
     // Deletes the counters of a (deleted) bucket (see buckets::getCountersBucket). Returns false on error
     static bool deleteBucketCounters(SingleFileStorage& sfs, const int64_t bucketId);
@@ -815,6 +817,8 @@ private:
         return extents;
     }
     EvpMdCtx evpMdCtx GUARDED_BY(requestOwner);
+    // Data of the extents was written to the data file (see SingleFileStorage::write_ext)
+    bool extentsDataFileWritten GUARDED_BY(requestOwner) = false;
     std::string contentMd5 GUARDED_BY(requestOwner);
     std::unique_ptr<PayloadHashBase> payloadHash GUARDED_BY(requestOwner);
     std::unique_ptr<PayloadHashBase> sdkChecksumHash GUARDED_BY(requestOwner);
