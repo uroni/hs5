@@ -586,6 +586,8 @@ public:
 private:
     // Linked frag info adding an object with data
     static bool is_linked_add_with_data(const SFragInfo& frag_info);
+    // Whether the frag info or a frag info linked to it adds an object with data (in the data file or WAL)
+    static bool has_data_ext(const SFragInfo& frag_info);
     // Finishes the commit info of a commit: notifies the waiting commit() or calls the callback of commit_async
     // (and deletes the commit info). Must be called without mutex locked
     static void finish_commit_info(SCommitInfo* commit_info, int64_t commit_errors);

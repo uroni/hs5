@@ -4726,6 +4726,16 @@ bool SingleFileStorage::is_linked_add_with_data(const SFragInfo& frag_info)
     return (frag_info.action == FragAction::Add || frag_info.action == FragAction::AddNoDelOld) && frag_info.len > 0;
 }
 
+bool SingleFileStorage::has_data_ext(const SFragInfo& frag_info)
+{
+    for (auto curr = &frag_info; curr != nullptr; curr = curr->linked.get())
+    {
+        if (is_linked_add_with_data(*curr))
+            return true;
+    }
+    return false;
+}
+
 void SingleFileStorage::free_linked_extents(const SFragInfo* linked)
 {
     for (; linked != nullptr; linked = linked->linked.get())
@@ -7515,6 +7525,10 @@ void SingleFileStorage::operator()()
     };
 
     auto can_skip_commit = false;
+    // An item referencing data in the data file was written to the WAL since the data file was last synced, so the
+    // next WAL commit has to sync the data file first. Data of objects not added yet (e.g. uploads in progress) is
+    // synced once they are added
+    auto wal_needs_data_sync = false;
 
     size_t mod_items = 0;
 
@@ -7715,6 +7729,9 @@ void SingleFileStorage::operator()()
             ++commit_errors;
         }
 
+        if (!wal_needs_data_sync && !from_startup_wal && !linked_in_wal && has_data_ext(frag_info))
+            wal_needs_data_sync = true;
+
         // Linked frag infos are serialized with the frag info in the WAL (and not written to it themselves)
         assert(!frag_info.linked || WalFile::needsWrite(frag_info));
 
@@ -7786,7 +7803,7 @@ void SingleFileStorage::operator()()
             !from_startup_wal &&
             wal_file && wal_file->size() < FLAGS_max_wal_size_mb * 1024 * 1024 && wal_file->items() < FLAGS_max_wal_items)
         {
-            if (wal_write_data >= 0 && data_file_dirty.exchange(false))
+            if (wal_write_data >= 0 && wal_needs_data_sync && data_file_dirty.exchange(false))
             {
                 if (!no_sync && data_file.fsyncNoInt() != 0)
                 {
@@ -7800,6 +7817,8 @@ void SingleFileStorage::operator()()
                     ++commit_errors;
                 }
             }
+
+            wal_needs_data_sync = false;
 
             int64_t local_curr_partid;
             int64_t local_curr_version;
