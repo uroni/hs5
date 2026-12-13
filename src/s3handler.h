@@ -741,8 +741,9 @@ private:
     template <typename F>
     static void runInHttpThread(folly::EventBase* evb, std::shared_ptr<S3Handler> self, F&& f)
     {
-        evb->runInEventBaseThread([self = std::move(self), evb, f = std::forward<F>(f)]() NO_THREAD_SAFETY_ANALYSIS mutable
-                                  {
+        // Always queue to preserve order (runInEventBaseThread uses runInLoop in the HTTP thread)
+        evb->runInEventBaseThreadAlwaysEnqueue([self = std::move(self), evb, f = std::forward<F>(f)]() NO_THREAD_SAFETY_ANALYSIS mutable
+                                               {
                                       self->assertOnHttpThread(evb);
                                       try
                                       {
