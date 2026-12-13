@@ -45,9 +45,10 @@
 #include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
+#include <openssl/core_names.h>
 #include <openssl/crypto.h>
-#include <openssl/hmac.h>
 #include <openssl/md5.h>
+#include <openssl/params.h>
 #include <openssl/sha.h>
 #include <openssl/types.h>
 #include <optional>
@@ -275,6 +276,49 @@ namespace
     };
 } // namespace
 
+namespace
+{
+    // Fetched once, as HMAC() fetches the algorithms on each call. Must not be used during static initialization
+    EVP_MAC* const hmacMac = EVP_MAC_fetch(nullptr, "HMAC", nullptr);
+
+    struct EvpMacCtxFree
+    {
+        void operator()(EVP_MAC_CTX* ctx) const
+        {
+            EVP_MAC_CTX_free(ctx);
+        }
+    };
+    using EvpMacCtxPtr = std::unique_ptr<EVP_MAC_CTX, EvpMacCtxFree>;
+
+    // HMAC context with the digest set (so it is not fetched on each use)
+    EvpMacCtxPtr newHmacCtx(const char* digest)
+    {
+        EvpMacCtxPtr ctx(EVP_MAC_CTX_new(hmacMac));
+        OSSL_PARAM params[] = { OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST, const_cast<char*>(digest), 0),
+                                OSSL_PARAM_construct_end() };
+        if (ctx == nullptr || EVP_MAC_CTX_set_params(ctx.get(), params) != 1)
+        {
+            XLOGF(FATAL, "Creating HMAC context for {} failed", digest);
+        }
+        return ctx;
+    }
+
+    std::string hmacBinary(EVP_MAC_CTX* ctx, const size_t macSize, const std::string& key, const std::string& payload)
+    {
+        std::string ret;
+        ret.resize(macSize);
+        size_t len = 0;
+        if (EVP_MAC_init(ctx, reinterpret_cast<const unsigned char*>(key.data()), key.size(), nullptr) != 1 ||
+            EVP_MAC_update(ctx, reinterpret_cast<const unsigned char*>(payload.data()), payload.size()) != 1 ||
+            EVP_MAC_final(ctx, reinterpret_cast<unsigned char*>(&ret[0]), &len, ret.size()) != 1 ||
+            len != macSize)
+        {
+            XLOG(FATAL) << "Calculating HMAC failed";
+        }
+        return ret;
+    }
+} // namespace
+
 std::string hashSha256Hex(const std::string_view payload)
 {
     unsigned char md[SHA256_DIGEST_LENGTH];
@@ -293,14 +337,8 @@ const std::string emptyPayloadHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e464
 std::string hmacSha256Binary(const std::string& key,
                              const std::string& payload)
 {
-    std::string ret;
-    ret.resize(SHA256_DIGEST_LENGTH);
-    unsigned int len = SHA256_DIGEST_LENGTH;
-    HMAC(EVP_sha256(), key.data(), key.size(),
-         reinterpret_cast<const unsigned char*>(payload.data()), payload.size(),
-         reinterpret_cast<unsigned char*>(&ret[0]), &len);
-    assert(len == SHA256_DIGEST_LENGTH);
-    return ret;
+    thread_local const auto ctx = newHmacCtx("SHA256");
+    return hmacBinary(ctx.get(), SHA256_DIGEST_LENGTH, key, payload);
 }
 
 const size_t SHA1_DIGEST_LENGTH = 20;
@@ -309,14 +347,8 @@ constexpr size_t uploadIdNonceSize = 8;
 std::string hmacSha1Binary(const std::string& key,
                            const std::string& payload)
 {
-    std::string ret;
-    ret.resize(SHA1_DIGEST_LENGTH);
-    unsigned int len = SHA1_DIGEST_LENGTH;
-    HMAC(EVP_sha1(), key.data(), key.size(),
-         reinterpret_cast<const unsigned char*>(payload.data()), payload.size(),
-         reinterpret_cast<unsigned char*>(&ret[0]), &len);
-    assert(len == SHA1_DIGEST_LENGTH);
-    return ret;
+    thread_local const auto ctx = newHmacCtx("SHA1");
+    return hmacBinary(ctx.get(), SHA1_DIGEST_LENGTH, key, payload);
 }
 
 std::string getDate(const std::tm& final_tm)
