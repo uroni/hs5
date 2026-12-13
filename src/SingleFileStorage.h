@@ -13,6 +13,7 @@
 #include <assert.h>
 #include <condition_variable>
 #include <filesystem>
+#include <folly/Function.h>
 #include <folly/io/IOBuf.h>
 #include <folly/io/IOBufQueue.h>
 #include <functional>
@@ -171,6 +172,9 @@ public:
         int64_t commit_errors;
         std::mutex commit_done_mutex;
         std::condition_variable commit_done;
+        // Only for commits (see commit_async): called (in the commit thread) instead of notifying commit_done.
+        // The commit info is owned by the commit thread then, which deletes it after calling the callback
+        folly::Function<void(int64_t commit_errors)> commit_done_callback;
         int64_t new_datafile_offset;
         int64_t new_datafile_offset_end;
         SFragInfo* frag_info;
@@ -355,6 +359,11 @@ public:
     }
 
     bool commit(bool background_queue, int64_t transid, int64_t disk_id, const bool pre_sync);
+
+    // Like commit(false, -1, false), but does not wait for the commit. Calls callback with the number of commit
+    // errors (0 on success) in the commit thread after the commit, so it must not wait for the commit thread (e.g.
+    // by using this storage). If the storage is dead, callback is called with an error in the calling thread
+    void commit_async(folly::Function<void(int64_t commit_errors)> callback);
 
     bool empty_queue(bool background_queue);
 
@@ -573,6 +582,9 @@ public:
 private:
     // Linked frag info adding an object with data
     static bool is_linked_add_with_data(const SFragInfo& frag_info);
+    // Finishes the commit info of a commit: notifies the waiting commit() or calls the callback of commit_async
+    // (and deletes the commit info). Must be called without mutex locked
+    static void finish_commit_info(SCommitInfo* commit_info, int64_t commit_errors);
     // Frees the data of the objects added by the linked frag infos (which were not queued)
     void free_linked_extents(const SFragInfo* linked);
 

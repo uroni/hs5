@@ -9187,20 +9187,22 @@ void S3Handler::finalizePutObject(folly::EventBase* evb, std::shared_ptr<S3Handl
         extents.clear();
     }
 
-    if (!commit())
+    // Sends the response after the commit. Requires the request owner token (and moves it on)
+    auto finish = [this, evb, self, changeMessages = std::move(changeMessages), etagBin = md5sumBinFromData(md5sum), lastModified, copySourceVersion](const bool commitOk) mutable NO_THREAD_SAFETY_ANALYSIS
     {
-        XLOGF(WARN, "Commit obj {} failed", keyInfo.key);
-        sendResponse(evb, self, 500, "Internal error", "Commit error");
-        return;
-    }
+        if (!commitOk)
+        {
+            XLOGF(WARN, "Commit obj {} failed", keyInfo.key);
+            sendResponse(evb, self, 500, "Internal error", "Commit error");
+            return;
+        }
 
-    if (changeMessages)
-        changeMessages->applied();
+        XLOGF(DBG0, "Successfully wrote object {} etag {}", keyInfo.key, folly::hexlify(etagBin));
 
-    XLOGF(DBG0, "Successfully wrote object {} etag {}", keyInfo.key, folly::hexlify(md5sumBinFromData(md5sum)));
-
-    runInHttpThreadWithOwner(evb, self, [this, etagBin = md5sumBinFromData(md5sum), lastModified, copySourceVersion]() REQUIRES(this->httpThread, this->requestOwner)
-                             {
+        runInHttpThreadWithOwner(evb, self, [this, changeMessages = std::move(changeMessages), etagBin = std::move(etagBin), lastModified, copySourceVersion]() mutable REQUIRES(this->httpThread, this->requestOwner)
+                                 {
+                if (changeMessages)
+                    changeMessages->applied();
                 assertActive();
                 setFinished();
                 ResponseBuilder resp(downstream());
@@ -9276,6 +9278,23 @@ void S3Handler::finalizePutObject(folly::EventBase* evb, std::shared_ptr<S3Handl
                     resp.body(postResponseBody);
                 }
                 resp.sendWithEOM(); });
+    };
+
+    // Without manual commit (see commitStorage), don't wait for the commit in this thread: the commit thread
+    // continues with the response
+    if (!sfs().get_auto_manual_commit() && !FLAGS_pre_sync_commit)
+    {
+        releaseRequestOwner();
+        sfs().commit_async([self, finish = std::move(finish)](const int64_t commitErrors) mutable NO_THREAD_SAFETY_ANALYSIS
+                           {
+                               // In the commit thread (or this thread if the storage is dead), which must not wait for
+                               // anything (e.g. the storage)
+                               self->takeRequestOwner();
+                               finish(commitErrors == 0); });
+        return;
+    }
+
+    finish(commit());
 }
 
 void S3Handler::onEOM() noexcept

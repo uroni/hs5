@@ -3140,6 +3140,46 @@ bool SingleFileStorage::commit(bool background_queue, int64_t transid, int64_t d
     return commit_info.commit_errors == 0;
 }
 
+void SingleFileStorage::commit_async(folly::Function<void(int64_t commit_errors)> callback)
+{
+    if (is_dead)
+    {
+        callback(1);
+        return;
+    }
+
+    auto commit_info = std::make_unique<SCommitInfo>();
+    commit_info->commit_done_callback = std::move(callback);
+
+    std::scoped_lock lock(mutex);
+
+    SFragInfo frag_info;
+    frag_info.offset = -1;
+    frag_info.len = 0;
+    frag_info.action = FragAction::Commit;
+    // Owned by the commit thread now (see finish_commit_info)
+    frag_info.commit_info = commit_info.release();
+
+    commit_queue.push_back(std::move(frag_info));
+    cond.notify_all();
+}
+
+void SingleFileStorage::finish_commit_info(SCommitInfo* commit_info, const int64_t commit_errors)
+{
+    if (commit_info->commit_done_callback)
+    {
+        std::unique_ptr<SCommitInfo> owned_commit_info(commit_info);
+        auto callback = std::move(owned_commit_info->commit_done_callback);
+        owned_commit_info.reset();
+        callback(commit_errors);
+        return;
+    }
+
+    std::scoped_lock commit_done_lock(commit_info->commit_done_mutex);
+    commit_info->commit_errors = commit_errors;
+    commit_info->commit_done.notify_all();
+}
+
 bool SingleFileStorage::empty_queue(bool background_queue)
 {
     if (is_dead)
@@ -7571,9 +7611,7 @@ void SingleFileStorage::operator()()
             {
                 if (pending_commit.commit_info != nullptr)
                 {
-                    std::scoped_lock commit_done_lock(pending_commit.commit_info->commit_done_mutex);
-                    pending_commit.commit_info->commit_errors = commit_errors;
-                    pending_commit.commit_info->commit_done.notify_all();
+                    finish_commit_info(pending_commit.commit_info, commit_errors);
                     has_commit_info = true;
                 }
             }
@@ -7616,11 +7654,7 @@ void SingleFileStorage::operator()()
             {
                 {
                     if (frag_info.commit_info != nullptr)
-                    {
-                        std::scoped_lock commit_done_lock(frag_info.commit_info->commit_done_mutex);
-                        frag_info.commit_info->commit_errors = 0;
-                        frag_info.commit_info->commit_done.notify_all();
-                    }
+                        finish_commit_info(frag_info.commit_info, 0);
                     finish_pending_commits(commit_errors);
                 }
 
@@ -7763,9 +7797,7 @@ void SingleFileStorage::operator()()
             bool has_commit_info = false;
             if (frag_info.commit_info != nullptr)
             {
-                std::scoped_lock commit_done_lock(frag_info.commit_info->commit_done_mutex);
-                frag_info.commit_info->commit_errors = commit_errors;
-                frag_info.commit_info->commit_done.notify_all();
+                finish_commit_info(frag_info.commit_info, commit_errors);
                 has_commit_info = true;
             }
             has_commit_info |= finish_pending_commits(commit_errors);
@@ -8147,9 +8179,7 @@ void SingleFileStorage::operator()()
             {
                 if (frag_info.commit_info != nullptr)
                 {
-                    std::scoped_lock commit_done_lock(frag_info.commit_info->commit_done_mutex);
-                    frag_info.commit_info->commit_errors = commit_errors;
-                    frag_info.commit_info->commit_done.notify_all();
+                    finish_commit_info(frag_info.commit_info, commit_errors);
                     has_commit_info = true;
                 }
 
@@ -8930,6 +8960,33 @@ void SingleFileStorage::operator()()
             }
         }
     }
+
+    // Commits of commit_async which were not run (waiters of commit() are not woken up, but these would not be
+    // answered and leak)
+    std::vector<SCommitInfo*> async_commit_infos;
+    {
+        if (!lock.owns_lock())
+            lock.lock();
+
+        auto collect = [&async_commit_infos](auto& queue)
+        {
+            for (auto& item : queue)
+            {
+                if (item.action == FragAction::Commit && item.commit_info != nullptr &&
+                    item.commit_info->commit_done_callback)
+                {
+                    async_commit_infos.push_back(item.commit_info);
+                    item.commit_info = nullptr;
+                }
+            }
+        };
+        collect(pending_commits);
+        collect(commit_queue);
+        collect(commit_background_queue);
+        lock.unlock();
+    }
+    for (auto commit_info : async_commit_infos)
+        finish_commit_info(commit_info, 1);
 
     while (references > 0)
     {
