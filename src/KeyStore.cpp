@@ -259,12 +259,12 @@ KeyStore::ReadRes KeyStore::getString(const std::string& key, const ReadMode mod
 }
 
 int KeyStore::prepareValue(const int64_t bucketId, const std::string& key, const ValueArg& value, const ContentType& contentType,
-                           const std::optional<ExpiryInfo>& expiry, PreparedValue& prepared, const std::string* redisData)
+                           const std::optional<ExpiryInfo>& expiry, PreparedValue& prepared, const std::string* protocolData)
 {
     ObjMetadata objMetadata;
     objMetadata.contentType = contentType;
-    if (redisData != nullptr)
-        objMetadata.redisData = *redisData;
+    if (protocolData != nullptr)
+        objMetadata.protocolData = *protocolData;
     if (expiry)
     {
         objMetadata.lockInfo.emplace();
@@ -345,7 +345,7 @@ int KeyStore::setValue(const int64_t bucketId, const std::string& key, const Val
 }
 
 int KeyStore::setValue(const int64_t bucketId, const std::string& key, const ValueArg& value, const ContentType& contentType,
-                       const std::optional<ExpiryInfo>& expiry, const std::string* redisData)
+                       const std::optional<ExpiryInfo>& expiry, const std::string* protocolData)
 {
     // Strings replace large collections. Delete their entries
     if (contentType.contentType == stringContentType().contentType && anyLargeCollections.load(std::memory_order_relaxed))
@@ -363,7 +363,7 @@ int KeyStore::setValue(const int64_t bucketId, const std::string& key, const Val
     }
 
     PreparedValue prepared(sfs);
-    auto rc = prepareValue(bucketId, key, value, contentType, expiry, prepared, redisData);
+    auto rc = prepareValue(bucketId, key, value, contentType, expiry, prepared, protocolData);
     if (rc != 0)
         return rc;
 
@@ -662,13 +662,13 @@ std::optional<std::string> KeyStore::openCollection(const std::string& key, cons
         cs.exists = true;
         cs.expiry = expiry;
         cs.small.expiry = expiry;
-        if (objMetadata == nullptr || !objMetadata->redisData)
+        if (objMetadata == nullptr || !objMetadata->protocolData)
         {
             cs.large = true;
             return std::nullopt;
         }
 
-        if (!cs.small.deserialize(*objMetadata->redisData))
+        if (!cs.small.deserialize(*objMetadata->protocolData))
             return resp::error(fmt::format("ERR corrupted value of key '{}'", key));
         return std::nullopt;
     }

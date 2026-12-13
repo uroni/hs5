@@ -87,8 +87,9 @@ public:
 
     std::optional<LockInfo> lockInfo;
     bool legalHold = false;
-    // Serialized small Redis hash/set/sorted set, stored inline instead of as object data (see RedisServer)
-    std::optional<std::string> redisData;
+    // Protocol specific data of the object: serialized small Redis hash/set/sorted set (stored inline instead of as
+    // object data, see RedisServer) or AMQP message meta (see AmqpServer)
+    std::optional<std::string> protocolData;
 
     static std::unique_ptr<ObjMetadata> fromHeaders(proxygen::HTTPMessage& headers, bool& invalid);
 

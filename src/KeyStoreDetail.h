@@ -1056,7 +1056,7 @@ private:
     std::vector<size_t> locks;
 };
 
-// Small hash, set or sorted set, serialized inline in the object metadata (ObjMetadata::redisData) of the value: varint
+// Small hash, set or sorted set, serialized inline in the object metadata (ObjMetadata::protocolData) of the value: varint
 // format version (1), varint number of elements, then the elements (hash: field, value; set: member; sorted set:
 // member, score as little endian double). Strings are varint length + data. Larger collections are stored as one entry
 // per element (see LargeCollOps)

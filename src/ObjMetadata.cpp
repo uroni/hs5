@@ -27,8 +27,8 @@ int64_t ObjMetadata::flags() const
         f |= metadata_flag_with_lock_info;
     if (legalHold)
         f |= metadata_flag_with_legal_hold;
-    if (redisData.has_value())
-        f |= metadata_flag_with_redis_data;
+    if (protocolData.has_value())
+        f |= metadata_flag_with_protocol_data;
     return f;
 }
 
@@ -61,8 +61,8 @@ void ObjMetadata::serialize(CWData& wdata) const
             wdata.addVarInt(lockInfo->redisExpiryIndexVersion);
         }
     }
-    if (redisData.has_value())
-        wdata.addString2(*redisData);
+    if (protocolData.has_value())
+        wdata.addString2(*protocolData);
 }
 
 bool ObjMetadata::deserialize(CRData& rdata, const int64_t flags)
@@ -144,12 +144,12 @@ bool ObjMetadata::deserialize(CRData& rdata, const int64_t flags)
     {
         legalHold = true;
     }
-    if (flags & metadata_flag_with_redis_data)
+    if (flags & metadata_flag_with_protocol_data)
     {
         std::string val;
         if (!rdata.getStr2(&val))
             return false;
-        redisData = std::move(val);
+        protocolData = std::move(val);
     }
     return true;
 }

@@ -2644,7 +2644,7 @@ private:
             out.reader = std::make_shared<ObjectReader>(server.store.sfs, server.store.bucketName, queue->key, msg.version, ObjectReader::VersionSelect::Exact);
             out.size = out.reader->FileSize();
             const auto objMetadata = out.reader->GetObjMetadata();
-            if (objMetadata == nullptr || !objMetadata->redisData || !parseMessageMeta(*objMetadata->redisData, out.meta))
+            if (objMetadata == nullptr || !objMetadata->protocolData || !parseMessageMeta(*objMetadata->protocolData, out.meta))
                 out.meta = MessageMeta();
             if (out.size == 0)
             {
@@ -4142,7 +4142,7 @@ void AmqpServer::expireMessages()
                     ObjectReader reader(store.sfs, store.bucketName, q->key, msg.version, ObjectReader::VersionSelect::Exact);
                     MessageMeta meta;
                     const auto objMetadata = reader.GetObjMetadata();
-                    if (objMetadata != nullptr && objMetadata->redisData && parseMessageMeta(*objMetadata->redisData, meta))
+                    if (objMetadata != nullptr && objMetadata->protocolData && parseMessageMeta(*objMetadata->protocolData, meta))
                         deadLetter(q, meta.exchange, meta.routingKey, meta.props, reader, reader.FileSize() == 0 ? &meta.body : nullptr, "expired");
                 }
                 catch (const ObjectReadError& e)
