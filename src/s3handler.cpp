@@ -7403,6 +7403,19 @@ void S3Handler::readObject(folly::EventBase* evb, std::shared_ptr<S3Handler> sel
     beginPendingCleanup();
     auto& extents = ownedExtents();
 
+    if (offset >= put_remaining.load(std::memory_order_relaxed))
+    {
+        // Empty object: nothing to read, only finish the response
+        runInHttpThread(evb, self, [](const std::shared_ptr<S3Handler>& self) REQUIRES(self->httpThread)
+                        {
+            self->assertActive();
+            self->downstream()->sendEOM();
+            self->setFinished(); });
+        readFinalize();
+        releaseRequestOwner();
+        return;
+    }
+
     const size_t bufsize = FLAGS_get_buffer_size;
     folly::IOBufQueue buf;
 
