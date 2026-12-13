@@ -279,11 +279,9 @@ file_upload: Optional[FileUpload] = None
 
 def upload_file(file_idx: int):
     assert file_upload is not None
-    fpath = file_upload.tmp_path / f"test_file_{file_idx}.txt"
-    with open(fpath, "wb") as f:
-        f.write(b"a" * 1024)
-    file_upload.s3_client.upload_file(str(fpath), file_upload.bname, fpath.name)
-    fpath.unlink()
+    file_upload.s3_client.put_object(
+        Bucket=file_upload.bname, Key=f"test_file_{file_idx}.txt", Body=b"a" * 1024
+    )
 
 
 def upload_many_files(get_s3_client, tmp_path: Path):
