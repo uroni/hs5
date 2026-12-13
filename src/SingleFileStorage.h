@@ -92,31 +92,32 @@ public:
         DelNoCallback = 6
     };
 
+    // Serialized (WAL): Keep the values
     enum class FragAction
     {
-        Add,
-        Del,
-        DelNoCallback,
-        Commit,
-        FindFree,
-        AddNoDelOld,
-        DelOld,
-        RestoreOld,
-        EmptyQueue,
-        ReadFragInfo,
-        ReadFragInfoWithoutParsing,
-        FreeExtents,
-        ResetDelLog,
-        GetDiskId,
-        QueueDel,
-        UnqueueDel,
-        DelWithQueued,
-        ResetDelQueue,
-        AssertDelQueueEmpty,
-        DelFreemapWal,
-        AddFreemapWal,
-        ModifyData,
-        ModifyMetadata
+        Add = 0,
+        Del = 1,
+        DelNoCallback = 2,
+        Commit = 3,
+        FindFree = 4,
+        AddNoDelOld = 5,
+        DelOld = 6,
+        RestoreOld = 7,
+        EmptyQueue = 8,
+        ReadFragInfo = 9,
+        ReadFragInfoWithoutParsing = 10,
+        FreeExtents = 11,
+        ResetDelLog = 12,
+        GetDiskId = 13,
+        QueueDel = 14,
+        UnqueueDel = 15,
+        DelWithQueued = 16,
+        ResetDelQueue = 17,
+        AssertDelQueueEmpty = 18,
+        DelFreemapWal = 19,
+        AddFreemapWal = 20,
+        ModifyData = 21,
+        ModifyMetadata = 22
     };
 
     struct SFragInfo;
