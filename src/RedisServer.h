@@ -64,9 +64,10 @@ struct RedisCommand
  * - Delete markers (created via S3 DeleteObject) hide the object for string commands and are skipped by
  *   list commands.
  *
- * - Hashes, sets and sorted sets are an (unversioned) object each. Small ones are serialized into its metadata,
- *   larger ones are stored with one entry per element in the counters bucket (sorted sets additionally with an index
- *   by score). Modifications of fields of large collections only lock the key shared (and the fields).
+ * - Hashes, sets and sorted sets are an (unversioned) object each. Small ones are serialized as its value (always
+ *   stored inline in the metadata), larger ones have an empty value and are stored with one entry per element in the
+ *   counters bucket (sorted sets additionally with an index by score). Modifications of fields of large collections
+ *   only lock the key shared (and the fields).
  * - Key expiry (EXPIRE, SET EX, ...) is stored in the object metadata (ObjMetadata::LockInfo) of the value (of lists
  *   in their element counter, after the count), plus an index ordered by expiry time in the counters bucket (see
  *   buckets::getCountersBucket). Expired keys are hidden, deleted when accessed and by a background thread.

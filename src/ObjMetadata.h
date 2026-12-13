@@ -90,8 +90,7 @@ public:
 
     std::optional<LockInfo> lockInfo;
     bool legalHold = false;
-    // Protocol specific data of the object: serialized small Redis hash/set/sorted set (stored inline instead of as
-    // object data, see RedisServer) or AMQP message meta (see AmqpServer)
+    // Protocol specific data of the object: AMQP message meta (see AmqpServer)
     std::optional<std::string> protocolData;
     // Object data, if stored inline instead of in the data file (small objects, see inline_data_max). The object then
     // has no extents. Serialized last (see AmqpServer::prepareLinkedPublish)

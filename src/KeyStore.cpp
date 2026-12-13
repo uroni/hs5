@@ -351,7 +351,7 @@ int KeyStore::setValue(const int64_t bucketId, const std::string& key, const Val
 }
 
 int KeyStore::setValue(const int64_t bucketId, const std::string& key, const ValueArg& value, const ContentType& contentType,
-                       const std::optional<ExpiryInfo>& expiry, const std::string* protocolData)
+                       const std::optional<ExpiryInfo>& expiry, const int64_t inlineMax)
 {
     // Strings replace large collections. Delete their entries
     if (contentType.contentType == stringContentType().contentType && anyLargeCollections.load(std::memory_order_relaxed))
@@ -369,7 +369,7 @@ int KeyStore::setValue(const int64_t bucketId, const std::string& key, const Val
     }
 
     PreparedValue prepared(sfs);
-    auto rc = prepareValue(bucketId, key, value, contentType, expiry, prepared, protocolData);
+    auto rc = prepareValue(bucketId, key, value, contentType, expiry, prepared, nullptr, inlineMax);
     if (rc != 0)
         return rc;
 
@@ -668,13 +668,23 @@ std::optional<std::string> KeyStore::openCollection(const std::string& key, cons
         cs.exists = true;
         cs.expiry = expiry;
         cs.small.expiry = expiry;
-        if (objMetadata == nullptr || !objMetadata->protocolData)
+        // Small collections are the (non-empty) value of the key, large ones have an empty value and their elements as
+        // entries
+        const auto size = reader.FileSize();
+        if (size == 0)
         {
             cs.large = true;
             return std::nullopt;
         }
+        // Independent of settings, so collections stay readable. Larger values can only be written via S3 (with a
+        // collection content type)
+        constexpr int64_t maxSmallCollectionSize = 64 * 1024 * 1024;
+        if (size > maxSmallCollectionSize)
+            return resp::error(fmt::format("ERR value of key '{}' is too large for a small collection ({} bytes)", key, size));
 
-        if (!cs.small.deserialize(*objMetadata->protocolData))
+        std::string data(static_cast<size_t>(size), '\0');
+        reader.Read(data.data(), size, 0);
+        if (!cs.small.deserialize(data))
             return resp::error(fmt::format("ERR corrupted value of key '{}'", key));
         return std::nullopt;
     }
@@ -712,7 +722,8 @@ int KeyStore::writeSmallCollection(const int64_t bucketId, const std::string& ke
     if (static_cast<int64_t>(coll.size()) <= FLAGS_redis_collection_inline_max_entries &&
         static_cast<int64_t>(data.size()) <= FLAGS_redis_collection_inline_max_bytes)
     {
-        return setValue(bucketId, key, ValueArg{}, collectionContentType(coll.type), coll.expiry, &data);
+        // Always inline (independent of inline_data_max)
+        return setValue(bucketId, key, ValueArg{ .data = data }, collectionContentType(coll.type), coll.expiry, std::numeric_limits<int64_t>::max());
     }
 
     // Convert to large collection. Remove entries left over (e.g. if the key was deleted via S3)
@@ -725,7 +736,7 @@ int KeyStore::writeSmallCollection(const int64_t bucketId, const std::string& ke
     rc = large.addAll(coll);
     if (rc != 0)
         return rc;
-    return setValue(bucketId, key, ValueArg{}, collectionContentType(coll.type), coll.expiry, nullptr);
+    return setValue(bucketId, key, ValueArg{}, collectionContentType(coll.type), coll.expiry);
 }
 
 bool KeyStore::locksCollection(const std::string& key, const KeyType type, const std::vector<std::string>& fields, CollLocks& locks,

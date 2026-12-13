@@ -13,6 +13,7 @@ import uuid
 import pytest
 import redis
 from mypy_boto3_s3.type_defs import ObjectVersionTypeDef
+from redis.typing import EncodableT, FieldT
 
 from hs5_fixture import Hs5Runner, hs5_redis, hs5_redis_large, is_asan_build
 
@@ -1856,3 +1857,50 @@ def test_redis_inline_values(
         assert r.lrange("list", 0, -1) == elems[1:]
     finally:
         runner.stop(cleanup=True, kill=False)
+
+
+def test_redis_small_collections_as_value(hs5_redis: Hs5Runner):
+    """Small hashes/sets/sorted sets are the (inline) value of their key, large ones have an empty value"""
+    r = hs5_redis.get_redis_client()
+    s3 = hs5_redis.get_s3_client()
+    bucket = hs5_redis.redis_bucket()
+
+    small: dict[FieldT, EncodableT] = {f"f{i}": f"v{i}" for i in range(10)}
+    small_bytes = {f"f{i}".encode(): f"v{i}".encode() for i in range(10)}
+    assert r.hset("hsmall", mapping=small) == len(small)
+    assert r.sadd("ssmall", "a", "b", "c") == 3
+    assert r.zadd("zsmall", {"a": 1, "b": 2}) == 2
+    large: dict[FieldT, EncodableT] = {f"f{i}": f"v{i}" for i in range(1000)}
+    assert r.hset("hlarge", mapping=large) == len(large)
+
+    hs5_redis.commit_storage(s3)
+    sizes = {
+        o.get("Key"): o.get("Size", -1)
+        for o in s3.list_objects_v2(Bucket=bucket).get("Contents", [])
+    }
+    for k in ("hsmall", "ssmall", "zsmall"):
+        assert sizes[k] > 0
+        body = s3.get_object(Bucket=bucket, Key=k)["Body"].read()
+        assert len(body) == sizes[k]
+    assert sizes["hlarge"] == 0
+
+    # A copy (with its content type) is the same collection
+    s3.copy_object(
+        Bucket=bucket, Key="hcopy", CopySource={"Bucket": bucket, "Key": "hsmall"}
+    )
+    assert r.type("hcopy") == b"hash"
+    assert r.hgetall("hcopy") == small_bytes
+    assert r.hset("hcopy", "new", "x") == 1
+    assert r.hget("hcopy", "new") == b"x"
+    assert r.hgetall("hsmall") == small_bytes
+
+    assert r.smembers("ssmall") == {b"a", b"b", b"c"}
+    assert [tuple(e) for e in r.zrange("zsmall", 0, -1, withscores=True)] == [
+        (b"a", 1.0),
+        (b"b", 2.0),
+    ]
+    assert r.hlen("hlarge") == len(large)
+
+    # Shrinking a small collection to empty deletes the key
+    assert r.srem("ssmall", "a", "b", "c") == 3
+    assert r.exists("ssmall") == 0

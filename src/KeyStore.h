@@ -209,17 +209,17 @@ public:
     ReadRes getString(const std::string& key, const ReadMode mode);
     ReadRes readFromReader(std::shared_ptr<ObjectReader> reader, const std::string& key, const ReadMode mode);
     // Writes value to the data file (unless it was streamed already or is stored inline) and sets the object metadata.
-    // protocolData: ObjMetadata::protocolData (small collections, AMQP message meta). Values (not streamed) up to
-    // inlineMax bytes (inline_data_max if negative) are stored inline in the object metadata (ObjMetadata::inlineData)
+    // protocolData: ObjMetadata::protocolData (AMQP message meta). Values (not streamed) up to inlineMax
+    // bytes (inline_data_max if negative) are stored inline in the object metadata (ObjMetadata::inlineData)
     int prepareValue(const int64_t bucketId, const std::string& key, const ValueArg& value, const ContentType& contentType,
                      const std::optional<ExpiryInfo>& expiry, PreparedValue& prepared, const std::string* protocolData = nullptr,
                      const int64_t inlineMax = -1);
     int deleteVersion(const int64_t bucketId, const std::string& key, const int64_t version, const bool requireExisting, bool& deleted);
     // Writes value as unversioned object (version 0) and deletes all other versions. Does not commit
     int setValue(const int64_t bucketId, const std::string& key, const ValueArg& value, const std::optional<ExpiryInfo>& expiry);
-    // Strings replace large collections (their entries are deleted)
+    // Strings replace large collections (their entries are deleted). inlineMax: see prepareValue
     int setValue(const int64_t bucketId, const std::string& key, const ValueArg& value, const ContentType& contentType,
-                 const std::optional<ExpiryInfo>& expiry, const std::string* protocolData = nullptr);
+                 const std::optional<ExpiryInfo>& expiry, const int64_t inlineMax = -1);
     // Deletes all versions of key. existed is set if it had a value. Does not commit
     int deleteKey(const int64_t bucketId, const std::string& key, bool& existed);
     // value is read with ReadMode::Bulk
@@ -257,7 +257,8 @@ public:
     // Opens the collection for reading. If multiElement is set, the read is made atomic (see collGroupLocks)
     std::optional<std::string> openCollectionForRead(const std::string& key, const KeyType type, const bool multiElement, CollLocks& locks,
                                                      CollState& cs);
-    // Writes a small collection (inline, or converted to a large one if too large; deletes the key if empty). Does not commit
+    // Writes a small collection (serialized as value of the key, inline in the metadata, or converted to a large one if
+    // too large; deletes the key if empty). Does not commit
     int writeSmallCollection(const int64_t bucketId, const std::string& key, const Collection& coll, bool& converted);
     // Deletes the entries of a large collection
     int deleteCollectionEntries(const int64_t bucketId, const std::string& key);
