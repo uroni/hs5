@@ -6388,12 +6388,12 @@ void S3Handler::deleteObjects()
                                if (self->s3ChangesAmqp.server == nullptr)
                                    return nullptr;
                                changeMessages.emplace(self->s3ChangesAmqp, S3ChangeEvent{ .eventName = delNewest ? "ObjectRemoved:DeleteMarkerCreated" : "ObjectRemoved:Delete",
-                                                                                                       .bucketId = self->keyInfo.bucketId,
-                                                                                                       .key = obj.key,
-                                                                                                       .versionId = std::move(versionId),
-                                                                                                       .accessKey = self->requestAccessKey,
-                                                                                                       .sourceIp = self->requestSourceIp,
-                                                                                                       .sequencer = sequencer });
+                                                                                          .bucketId = self->keyInfo.bucketId,
+                                                                                          .key = obj.key,
+                                                                                          .versionId = std::move(versionId),
+                                                                                          .accessKey = self->requestAccessKey,
+                                                                                          .sourceIp = self->requestSourceIp,
+                                                                                          .sequencer = sequencer });
                                return changeMessages->link();
                            };
 
@@ -6640,12 +6640,12 @@ void S3Handler::deleteObject(proxygen::HTTPMessage& headers, const bool bypassGo
                            if (withVersionId)
                                sequencer = delNewest ? self->keyInfo.version : self->sfs().get_next_version();
                            changeMessages.emplace(self->s3ChangesAmqp, S3ChangeEvent{ .eventName = delNewest ? "ObjectRemoved:DeleteMarkerCreated" : "ObjectRemoved:Delete",
-                                                                                                   .bucketId = self->keyInfo.bucketId,
-                                                                                                   .key = self->keyInfo.key,
-                                                                                                   .versionId = withVersionId ? self->sfs().encrypt_id(self->keyInfo.version) : std::string(),
-                                                                                                   .accessKey = self->requestAccessKey,
-                                                                                                   .sourceIp = self->requestSourceIp,
-                                                                                                   .sequencer = sequencer });
+                                                                                      .bucketId = self->keyInfo.bucketId,
+                                                                                      .key = self->keyInfo.key,
+                                                                                      .versionId = withVersionId ? self->sfs().encrypt_id(self->keyInfo.version) : std::string(),
+                                                                                      .accessKey = self->requestAccessKey,
+                                                                                      .sourceIp = self->requestSourceIp,
+                                                                                      .sequencer = sequencer });
                            return changeMessages->link();
                        };
 

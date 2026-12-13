@@ -4,9 +4,9 @@
 #include "UserMetadata.h"
 #include "data.h"
 #include <chrono>
+#include <gflags/gflags.h>
 #include <memory>
 #include <optional>
-#include <gflags/gflags.h>
 #include <string>
 
 DECLARE_int64(inline_data_max);
