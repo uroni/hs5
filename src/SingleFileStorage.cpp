@@ -55,6 +55,7 @@ DEFINE_bool(wal_write_thread, true, "Use a separate thread for WAL file data wri
 DEFINE_bool(preallocate_data, true, "Preallocate data file space to improve performance and fragmentation");
 DEFINE_int32(test_read_prepare_delay_ms, 0, "Sleep in read_prepare between looking up and registering a read (for testing)");
 DEFINE_int64(trim_freespace_size, 1 * 1024 * 1024, "If more than this amount of free space is continuouly in the data file, free it up by punching holes (in bytes)");
+DEFINE_bool(data_start_writeback, false, "Start writeback of data written to the data file right away (sync_file_range), so syncing it on commit has less to write");
 DEFINE_bool(wal_commit_sync, true, "Sync the WAL file on each commit. Without it, commits are written to the OS (they survive a crash of the process, but the commits of up to the last second can be lost on an OS crash or power loss). The WAL is still synced at least every second and before full index commits");
 DEFINE_int64(commit_max_defer_ms, 10, "Max time a requested commit is deferred while modifications are queued (to commit them together), in ms");
 DEFINE_uint32(idl_dirty_max, 50, "Maximum number of dirty entries in the LMDB database before flush to disk in MiB");
@@ -2199,6 +2200,9 @@ int SingleFileStorage::write_ext(const Ext& ext, const char* data, size_t data_s
 
     if (wal_file && !walWrite && wal_write_data >= 0)
         data_file_dirty = true;
+
+    if (!walWriteThread && FLAGS_data_start_writeback)
+        sel_data_file->startWriteback(ext.data_file_offset, data_size);
 
     if (walWrite &&
         !wal_file->writeData(ext.data_file_offset, data, data_size, walWriteThread))

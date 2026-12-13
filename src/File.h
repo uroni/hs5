@@ -358,6 +358,15 @@ public:
         return totalSize;
     }
 
+    // Start asynchronous writeback of the range (does not wait for it, nor sync metadata or the disk cache)
+    void startWriteback(off64_t offset, size_t count)
+    {
+        mapOp([](const File& file, size_t mapCount, size_t offset)
+              {
+            sync_file_range(file.fd(), offset, mapCount, SYNC_FILE_RANGE_WRITE);
+            return static_cast<ssize_t>(mapCount); }, count, offset, false);
+    }
+
     int fsyncNoInt() const
     {
         std::shared_lock readLock(mutex);
