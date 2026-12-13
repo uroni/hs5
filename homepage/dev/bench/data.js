@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797163347873,
+  "lastUpdate": 1797164004185,
   "repoUrl": "https://github.com/uroni/hs5",
   "entries": {
     "Benchmark": [
@@ -18631,6 +18631,149 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0",
             "extra": "mean: 4.283268872999997 sec\nrounds: 1"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "martin@urbackup.org",
+            "name": "Martin Raiber",
+            "username": "uroni"
+          },
+          "committer": {
+            "email": "martin@urbackup.org",
+            "name": "Martin Raiber",
+            "username": "uroni"
+          },
+          "distinct": true,
+          "id": "fcb0b05b4c6393b146e7f4c12c73671bdf8a84d7",
+          "message": "Store small S3 objects inline",
+          "timestamp": "2026-12-13T12:56:09+01:00",
+          "tree_id": "230d78e12cd3bcb94b11ba39859f3b836b0907c2",
+          "url": "https://github.com/uroni/hs5/commit/fcb0b05b4c6393b146e7f4c12c73671bdf8a84d7"
+        },
+        "date": 1797164003207,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "test/test_perf.py::test_perf_warp_mixed[hs5]",
+            "value": 0.007921382396937482,
+            "unit": "iter/sec",
+            "range": "stddev: 0",
+            "extra": "mean: 126.24059159000001 sec\nrounds: 1"
+          },
+          {
+            "name": "test/test_perf.py::test_perf_warp_mixed[minio]",
+            "value": 0.007876196581343014,
+            "unit": "iter/sec",
+            "range": "stddev: 0",
+            "extra": "mean: 126.96483507900007 sec\nrounds: 1"
+          },
+          {
+            "name": "test/test_perf.py::test_perf_upload_many_files_hs5",
+            "value": 0.09002150641712958,
+            "unit": "iter/sec",
+            "range": "stddev: 0.14998319032058036",
+            "extra": "mean: 11.108456632200022 sec\nrounds: 5"
+          },
+          {
+            "name": "test/test_perf.py::test_perf_upload_many_files_minio",
+            "value": 0.07113501844632746,
+            "unit": "iter/sec",
+            "range": "stddev: 0.22800757071033917",
+            "extra": "mean: 14.057773820000012 sec\nrounds: 5"
+          },
+          {
+            "name": "test/test_perf.py::test_perf_upload_many_files_garage_sqlite",
+            "value": 0.061757274440614934,
+            "unit": "iter/sec",
+            "range": "stddev: 0.185019897333379",
+            "extra": "mean: 16.19242443999999 sec\nrounds: 5"
+          },
+          {
+            "name": "test/test_perf_docker_registry.py::test_perf_docker_registry_filesystem",
+            "value": 0.37194467635670597,
+            "unit": "iter/sec",
+            "range": "stddev: 0",
+            "extra": "mean: 2.688571885999977 sec\nrounds: 1"
+          },
+          {
+            "name": "test/test_perf_docker_registry.py::test_perf_docker_registry_hs5",
+            "value": 0.2587370857227871,
+            "unit": "iter/sec",
+            "range": "stddev: 0",
+            "extra": "mean: 3.8649271990000216 sec\nrounds: 1"
+          },
+          {
+            "name": "test/test_perf_docker_registry.py::test_perf_docker_registry_hs5_no_wal",
+            "value": 0.22211010637116974,
+            "unit": "iter/sec",
+            "range": "stddev: 0",
+            "extra": "mean: 4.502271491999977 sec\nrounds: 1"
+          },
+          {
+            "name": "test/test_perf_docker_registry.py::test_perf_docker_registry_minio",
+            "value": 0.22774912014900944,
+            "unit": "iter/sec",
+            "range": "stddev: 0",
+            "extra": "mean: 4.390796325999986 sec\nrounds: 1"
+          },
+          {
+            "name": "test/test_perf_litestream.py::test_perf_litestream_sync[local_file]",
+            "value": 0.31788265160823614,
+            "unit": "iter/sec",
+            "range": "stddev: 0",
+            "extra": "mean: 3.1458149569999705 sec\nrounds: 1"
+          },
+          {
+            "name": "test/test_perf_litestream.py::test_perf_litestream_sync[hs5_perf]",
+            "value": 0.28702125677045737,
+            "unit": "iter/sec",
+            "range": "stddev: 0",
+            "extra": "mean: 3.484062508999955 sec\nrounds: 1"
+          },
+          {
+            "name": "test/test_perf_litestream.py::test_perf_litestream_sync[minio]",
+            "value": 0.24307065704596634,
+            "unit": "iter/sec",
+            "range": "stddev: 0",
+            "extra": "mean: 4.1140301019999015 sec\nrounds: 1"
+          },
+          {
+            "name": "test/test_perf_litestream.py::test_perf_litestream_sync[garage_sqlite]",
+            "value": 0.18817838663568998,
+            "unit": "iter/sec",
+            "range": "stddev: 0",
+            "extra": "mean: 5.314106565999964 sec\nrounds: 1"
+          },
+          {
+            "name": "test/test_perf_litestream.py::test_perf_litestream_sync_multi_db[local_file]",
+            "value": 0.4307202917995655,
+            "unit": "iter/sec",
+            "range": "stddev: 0",
+            "extra": "mean: 2.321692334999966 sec\nrounds: 1"
+          },
+          {
+            "name": "test/test_perf_litestream.py::test_perf_litestream_sync_multi_db[hs5_perf]",
+            "value": 0.3849257320231558,
+            "unit": "iter/sec",
+            "range": "stddev: 0",
+            "extra": "mean: 2.5979037430000744 sec\nrounds: 1"
+          },
+          {
+            "name": "test/test_perf_litestream.py::test_perf_litestream_sync_multi_db[minio]",
+            "value": 0.279907484429629,
+            "unit": "iter/sec",
+            "range": "stddev: 0",
+            "extra": "mean: 3.5726090069999827 sec\nrounds: 1"
+          },
+          {
+            "name": "test/test_perf_litestream.py::test_perf_litestream_sync_multi_db[garage_sqlite]",
+            "value": 0.14444157830465118,
+            "unit": "iter/sec",
+            "range": "stddev: 0",
+            "extra": "mean: 6.923214296999959 sec\nrounds: 1"
           }
         ]
       }
