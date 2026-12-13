@@ -278,13 +278,17 @@ namespace
 std::string hashSha256Hex(const std::string_view payload)
 {
     unsigned char md[SHA256_DIGEST_LENGTH];
-    SHA256(reinterpret_cast<const unsigned char*>(payload.data()),
-           payload.size(), md);
+    unsigned int len = SHA256_DIGEST_LENGTH;
+    if (EVP_Digest(payload.data(), payload.size(), md, &len, evpSha256, nullptr) != 1)
+    {
+        XLOG(FATAL) << "Calculating SHA256 failed";
+    }
     return folly::hexlify<std::string>(
         folly::ByteRange(md, SHA256_DIGEST_LENGTH));
 }
 
-const std::string emptyPayloadHash = hashSha256Hex("");
+// SHA256 of the empty string
+const std::string emptyPayloadHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 std::string hmacSha256Binary(const std::string& key,
                              const std::string& payload)
@@ -2645,7 +2649,7 @@ void S3Handler::onRequest(std::unique_ptr<HTTPMessage> headers) noexcept
             if (hasAwsChunkedEncoding)
             {
                 awsChunkedEncoding->isSigned = true;
-                awsChunkedEncoding->evpMdCtx.init(EVP_sha256());
+                awsChunkedEncoding->evpMdCtx.init(evpSha256);
             }
         }
 
@@ -3195,7 +3199,7 @@ void S3Handler::onRequest(std::unique_ptr<HTTPMessage> headers) noexcept
             keyInfo.bucketId = bucketInfo->id;
             keyInfo.versioning = bucketInfo->versioning;
 
-            if (!evpMdCtx.init(EVP_md5()))
+            if (!evpMdCtx.init(evpMd5))
             {
                 ResponseBuilder(downstream())
                     .status(500, "Internal error")
@@ -5056,7 +5060,7 @@ void S3Handler::putObject(proxygen::HTTPMessage& headers, std::optional<CopySour
     runInCpuThread(self,
                    [evb, copyObjectInfo = std::move(copyObjectInfo)](const std::shared_ptr<S3Handler>& self) RELEASE(self->requestOwner)
                    {
-                       if (!self->evpMdCtx.init(EVP_md5()))
+                       if (!self->evpMdCtx.init(evpMd5))
                        {
                            XLOGF(ERR, "Failed to initialize md5 context");
                            self->sendError(evb, self, 500, "Internal error", S3ErrorCode::InternalError, "Could not initialize md5");
@@ -5207,7 +5211,7 @@ void S3Handler::putObjectPart(proxygen::HTTPMessage& headers, int partNumber, in
     runInCpuThread(self,
                    [evb, partNumber, uploadId, uploadVerId, copyObjectInfo = std::move(copyObjectInfo)](const std::shared_ptr<S3Handler>& self) RELEASE(self->requestOwner)
                    {
-                       if (!self->evpMdCtx.init(EVP_md5()))
+                       if (!self->evpMdCtx.init(evpMd5))
                        {
                            XLOGF(ERR, "Failed to initialize md5 context");
                            self->sendError(evb, self, 500, "Internal error", S3ErrorCode::InternalError, "Could not initialize md5");
@@ -5472,7 +5476,7 @@ void S3Handler::finalizeMultipartUpload()
                        EVP_MD_CTX* md5Ctx = EVP_MD_CTX_new();
                        SCOPE_EXIT { EVP_MD_CTX_free(md5Ctx); };
                        if (md5Ctx == nullptr ||
-                           EVP_DigestInit(md5Ctx, EVP_md5()) != 1)
+                           EVP_DigestInit(md5Ctx, evpMd5) != 1)
                        {
                            XLOGF(ERR, "Failed to initialize md5 context");
                            self->sendError(evb, self, 500, "Internal error", S3ErrorCode::InternalError, "Error initializing hash function");
@@ -8389,7 +8393,7 @@ void S3Handler::onBody(std::unique_ptr<folly::IOBuf> body) noexcept
                             return;
                         }
 
-                        if (EVP_DigestInit(awsChunkedEncoding->evpMdCtx.ctx, EVP_sha256()) != 1)
+                        if (EVP_DigestInit(awsChunkedEncoding->evpMdCtx.ctx, evpSha256) != 1)
                         {
                             XLOGF(WARN, "Error initializing EVP digest context for chunked encoding body");
                             ResponseBuilder(downstream())
@@ -10942,7 +10946,7 @@ void S3Handler::postObject()
     runInCpuThread(self,
                    [evb](const std::shared_ptr<S3Handler>& self) RELEASE(self->requestOwner)
                    {
-                       if (!self->evpMdCtx.init(EVP_md5()))
+                       if (!self->evpMdCtx.init(evpMd5))
                        {
                            XLOGF(ERR, "Failed to initialize md5 context");
                            self->sendError(evb, self, 500, "Internal error", S3ErrorCode::InternalError, "Could not initialize md5");

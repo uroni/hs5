@@ -676,7 +676,7 @@ namespace kvdetail
     {
         unsigned char md[EVP_MAX_MD_SIZE];
         unsigned int mdLen = 0;
-        if (EVP_Digest(data.data(), data.size(), md, &mdLen, EVP_sha1(), nullptr) != 1)
+        if (EVP_Digest(data.data(), data.size(), md, &mdLen, evpSha1, nullptr) != 1)
             return std::string();
         std::string ret;
         for (unsigned int i = 0; i < mdLen; ++i)
@@ -735,7 +735,7 @@ namespace kvdetail
     {
         unsigned char md[EVP_MAX_MD_SIZE];
         unsigned int mdLen = 0;
-        if (EVP_Digest(data.data(), data.size(), md, &mdLen, EVP_sha256(), nullptr) != 1)
+        if (EVP_Digest(data.data(), data.size(), md, &mdLen, evpSha256, nullptr) != 1)
             return std::string();
         return std::string(reinterpret_cast<const char*>(md), mdLen);
     }
@@ -842,7 +842,7 @@ public:
 
     void prepare(const std::string& bucketName) REQUIRES(writer)
     {
-        if (!FLAGS_disable_md5_etag && !md5Ctx.init(EVP_md5()))
+        if (!FLAGS_disable_md5_etag && !md5Ctx.init(evpMd5))
         {
             err = EIO;
             return;

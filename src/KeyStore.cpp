@@ -300,7 +300,7 @@ int KeyStore::prepareValue(const int64_t bucketId, const std::string& key, const
     {
         unsigned char md5[EVP_MAX_MD_SIZE];
         unsigned int md5Len = 0;
-        if (EVP_Digest(value.data.data(), value.data.size(), md5, &md5Len, EVP_md5(), nullptr) != 1 || md5Len != MD5_DIGEST_LENGTH)
+        if (EVP_Digest(value.data.data(), value.data.size(), md5, &md5Len, evpMd5, nullptr) != 1 || md5Len != MD5_DIGEST_LENGTH)
             return EIO;
         metadata.addBuffer(reinterpret_cast<const char*>(md5), MD5_DIGEST_LENGTH);
     }

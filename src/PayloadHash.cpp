@@ -11,6 +11,10 @@
 #include <folly/logging/xlog.h>
 #include <openssl/sha.h>
 
+const EVP_MD* const evpMd5 = EVP_MD_fetch(nullptr, "MD5", nullptr);
+const EVP_MD* const evpSha1 = EVP_MD_fetch(nullptr, "SHA1", nullptr);
+const EVP_MD* const evpSha256 = EVP_MD_fetch(nullptr, "SHA256", nullptr);
+
 bool PayloadHashBase::isFinalExpected()
 {
     const auto gotHash = final();
@@ -70,7 +74,7 @@ void PayloadHashSha256::update(const unsigned char* data, const size_t len)
 
 bool PayloadHashSha256::init()
 {
-    return evpMdCtx.init(EVP_sha256());
+    return evpMdCtx.init(evpSha256);
 }
 
 // PayloadHashSha1 methods
@@ -96,7 +100,7 @@ void PayloadHashSha1::update(const unsigned char* data, const size_t len)
 
 bool PayloadHashSha1::init()
 {
-    return evpMdCtx.init(EVP_sha1());
+    return evpMdCtx.init(evpSha1);
 }
 
 // PayloadHashCrc32 methods

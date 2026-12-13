@@ -18,6 +18,12 @@ enum class AwsHashType
     Crc64NvmeFull = 8
 };
 
+// Fetched once, as EVP_md5(), EVP_sha1() and EVP_sha256() fetch the algorithm on each use. Must not be
+// used during static initialization
+extern const EVP_MD* const evpMd5;
+extern const EVP_MD* const evpSha1;
+extern const EVP_MD* const evpSha256;
+
 class EvpMdCtx
 {
 public:
