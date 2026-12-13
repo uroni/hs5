@@ -28,7 +28,7 @@ class AmqpConnection;
  * Server for AMQP 0-9-1 (as used by RabbitMQ clients), storing messages in a versioned bucket (via KeyStore).
  *
  * - Queues and exchanges have numeric ids (looked up by name in memory). Each queue is a key ("q/<id>"), each message a
- *   version of it (body as object data, or inline in the object metadata if it is small (amqp_inline_message_max) or
+ *   version of it (body as object data, or inline in the object metadata if it is small (inline_data_max) or
  *   posted by the server; exchange, routing key, properties and publish time inline in the object metadata). Messages
  *   are deleted when they are acknowledged.
  * - The server keeps an index of the ready messages of each queue in memory (loaded from storage on startup) and
@@ -101,7 +101,7 @@ public:
         MemoryMessage& operator=(const MemoryMessage&) = delete;
 
         const std::string body;
-        // Serialized message meta (as stored in the object metadata, without inline body)
+        // Serialized message meta (as stored in the object metadata)
         const std::string meta;
         std::atomic<int64_t>& memoryBytes;
         const int64_t accounted;
@@ -253,11 +253,10 @@ private:
     // exchange bindings). fromClient: Published by a client (not to internal exchanges)
     std::optional<Error> route(const std::string& vhost, const std::string& exchange, const std::string& routingKey, const std::string& props,
                                bool fromClient, std::vector<std::shared_ptr<Queue>>& queues) EXCLUDES(mutex);
-    // Republishes a message (body read from reader, or inlineBody if the message is stored inline, else nullptr) to the
-    // dead letter exchange of queue (if it has one). Large bodies are copied in chunks. reason: rejected or expired.
-    // Requests a commit if it stores a persistent message
+    // Republishes a message (body read from reader) to the dead letter exchange of queue (if it has one). Large bodies
+    // are copied in chunks. reason: rejected or expired. Requests a commit if it stores a persistent message
     void deadLetter(const std::shared_ptr<Queue>& queue, const std::string& exchange, const std::string& routingKey, const std::string& props,
-                    ObjectReader& reader, const std::string* inlineBody, const std::string& reason);
+                    ObjectReader& reader, const std::string& reason);
     // Deletes a queue and its messages (queue lock not held)
     void removeQueue(const std::shared_ptr<Queue>& queue) EXCLUDES(mutex);
     // Deletes the exclusive queues of a connection

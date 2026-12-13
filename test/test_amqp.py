@@ -1188,7 +1188,7 @@ def test_amqp_inline_messages(tmp_path: Path, testrun_uid: str):
         testrun_uid=testrun_uid,
         with_amqp=True,
         extra_args=[
-            f"--amqp_inline_message_max={inline_max}",
+            f"--inline_data_max={inline_max}",
             "--amqp_memory_message_max=0",
         ],
     )
@@ -1205,12 +1205,13 @@ def test_amqp_inline_messages(tmp_path: Path, testrun_uid: str):
                 "inl",
                 body,
                 pika.BasicProperties(
-                    delivery_mode=2, content_type="application/octet-stream",
+                    delivery_mode=2,
+                    content_type="application/octet-stream",
                     headers={"i": i},
                 ),
             )
 
-        # Only the message larger than inline_max has object data
+        # Listed with their body size (also if stored inline)
         s3 = runner.get_s3_client()
         runner.commit_storage(s3)
         sizes = sorted(
@@ -1219,7 +1220,7 @@ def test_amqp_inline_messages(tmp_path: Path, testrun_uid: str):
                 Bucket=runner.amqp_bucket(), Prefix="q/"
             ).get("Versions", [])
         )
-        assert sizes == [0, 0, 0, inline_max + 1]
+        assert sizes == sorted(len(b) for b in bodies)
 
         # Unacknowledged (requeued when the connection is closed)
         def get_all(redelivered: bool):

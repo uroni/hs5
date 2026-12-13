@@ -3907,24 +3907,30 @@ bool S3Handler::parseMultipartInfo(const std::string& md5sum, int64_t& totalLen,
     const auto itypeFlags = itype;
     itype = itype & ~metadata_known_flags;
 
-    if (objMetadata && itype == metadata_object)
+    // Without objMetadata, the metadata is still parsed if the data is stored inline (for the size)
+    if (itype == metadata_object && (objMetadata || (itypeFlags & metadata_flag_with_inline_data)))
     {
-        assert(sdkChecksumHash);
+        assert(!objMetadata || sdkChecksumHash);
 
         if (!rdata.incrementPtr(MD5_DIGEST_LENGTH))
             return false;
 
+        std::unique_ptr<ObjMetadata> tmpObjMetadata;
+        auto& outObjMetadata = objMetadata ? *objMetadata : tmpObjMetadata;
         if (itypeFlags & metadata_flag_has_obj_metadata)
         {
-            *objMetadata = std::make_unique<ObjMetadata>();
-            if (!(*objMetadata)->deserialize(rdata, itypeFlags))
+            outObjMetadata = std::make_unique<ObjMetadata>();
+            if (!outObjMetadata->deserialize(rdata, itypeFlags))
             {
-                *objMetadata = nullptr;
+                outObjMetadata = nullptr;
                 return false;
             }
+
+            if (outObjMetadata->inlineData)
+                totalLen = static_cast<int64_t>(outObjMetadata->inlineData->size());
         }
 
-        if (itypeFlags & metadata_flag_with_checksum)
+        if (objMetadata && (itypeFlags & metadata_flag_with_checksum))
         {
             if (!deserializeSdkChecksum(rdata, *sdkChecksumHash, true))
                 return false;
@@ -7416,6 +7422,24 @@ void S3Handler::readObject(folly::EventBase* evb, std::shared_ptr<S3Handler> sel
         return;
     }
 
+    if (objMetadata && objMetadata->inlineData)
+    {
+        // Small object stored inline: send the rest of the range at once
+        const auto end = put_remaining.load(std::memory_order_relaxed);
+        const auto& data = *objMetadata->inlineData;
+        assert(offset <= end && end <= static_cast<int64_t>(data.size()));
+        auto body = folly::IOBuf::copyBuffer(data.data() + offset, static_cast<size_t>(end - offset));
+        runInHttpThread(evb, self, [body = std::move(body)](const std::shared_ptr<S3Handler>& self) REQUIRES(self->httpThread) mutable
+                        {
+            self->assertActive();
+            self->done_bytes += body->length();
+            ResponseBuilder(self->downstream()).body(std::move(body)).sendWithEOM();
+            self->setFinished(); });
+        readFinalize();
+        releaseRequestOwner();
+        return;
+    }
+
     const size_t bufsize = FLAGS_get_buffer_size;
     folly::IOBufQueue buf;
 
@@ -10241,6 +10265,8 @@ void S3Handler::copyObject(folly::EventBase* evb, std::shared_ptr<S3Handler> sel
             // Object lock settings are not copied from the source object, but taken from the request headers
             newObjMetadata->lockInfo = objMetadata ? objMetadata->lockInfo : std::nullopt;
             newObjMetadata->legalHold = objMetadata ? objMetadata->legalHold : false;
+            // The data is copied to the data file
+            newObjMetadata->inlineData.reset();
             objMetadata = std::move(newObjMetadata);
         }
     }

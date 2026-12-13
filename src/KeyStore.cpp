@@ -259,12 +259,18 @@ KeyStore::ReadRes KeyStore::getString(const std::string& key, const ReadMode mod
 }
 
 int KeyStore::prepareValue(const int64_t bucketId, const std::string& key, const ValueArg& value, const ContentType& contentType,
-                           const std::optional<ExpiryInfo>& expiry, PreparedValue& prepared, const std::string* protocolData)
+                           const std::optional<ExpiryInfo>& expiry, PreparedValue& prepared, const std::string* protocolData,
+                           const int64_t inlineMax)
 {
     ObjMetadata objMetadata;
     objMetadata.contentType = contentType;
     if (protocolData != nullptr)
         objMetadata.protocolData = *protocolData;
+    // Empty values have no data either way
+    const bool storeInline = !value.streamed && !value.data.empty() &&
+                             static_cast<int64_t>(value.data.size()) <= (inlineMax < 0 ? FLAGS_inline_data_max : inlineMax);
+    if (storeInline)
+        objMetadata.inlineData = std::string(value.data);
     if (expiry)
     {
         objMetadata.lockInfo.emplace();
@@ -316,7 +322,7 @@ int KeyStore::prepareValue(const int64_t bucketId, const std::string& key, const
         return 0;
     }
 
-    if (value.data.empty())
+    if (value.data.empty() || storeInline)
         return 0;
 
     // Version is allocated when the value is added as object. Use the version with the longest encoding

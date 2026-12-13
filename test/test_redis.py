@@ -1752,3 +1752,107 @@ def test_redis_delayed_commit(tmpdir: Path, testrun_uid: str):
         assert r.lrange("ulist", 0, -1) == [b"z"]
     finally:
         runner.stop(cleanup=True, kill=False)
+
+
+@pytest.mark.parametrize("get_in_worker_threshold", [0, 100000])
+def test_redis_inline_values(
+    tmpdir: Path, testrun_uid: str, get_in_worker_threshold: int
+):
+    """Values up to inline_data_max are stored in the object metadata. They read the same via Redis and S3"""
+    inline_max = 100
+    loc = Path(tmpdir) / uuid.uuid4().hex
+    loc.mkdir()
+    runner = Hs5Runner(
+        loc,
+        data_file_size_limit_mb=100,
+        testrun_uid=testrun_uid,
+        with_redis=True,
+        extra_args=[
+            f"--inline_data_max={inline_max}",
+            f"--get_in_worker_threshold={get_in_worker_threshold}",
+        ],
+    )
+    try:
+        r = runner.get_redis_client()
+        s3 = runner.get_s3_client()
+        bucket = runner.redis_bucket()
+
+        values = {
+            "empty": b"",
+            "one": b"x",
+            "max": os.urandom(inline_max),
+            "large": os.urandom(inline_max + 1),
+        }
+        for k, v in values.items():
+            assert r.set(k, v)
+
+        def check(k: str, v: bytes):
+            assert r.get(k) == v
+            assert r.strlen(k) == len(v)
+            obj = s3.get_object(Bucket=bucket, Key=k)
+            assert obj["ContentLength"] == len(v)
+            assert obj["Body"].read() == v
+            assert obj["ETag"] == f'"{hashlib.md5(v).hexdigest()}"'
+            assert s3.head_object(Bucket=bucket, Key=k)["ContentLength"] == len(v)
+            attrs = s3.get_object_attributes(
+                Bucket=bucket, Key=k, ObjectAttributes=["ObjectSize"]
+            )
+            assert attrs["ObjectSize"] == len(v)
+            if len(v) > 10:
+                ranged = s3.get_object(Bucket=bucket, Key=k, Range="bytes=5-14")
+                assert ranged["ContentLength"] == 10
+                assert ranged["Body"].read() == v[5:15]
+                tail = s3.get_object(Bucket=bucket, Key=k, Range="bytes=-3")
+                assert tail["Body"].read() == v[-3:]
+
+        for k, v in values.items():
+            check(k, v)
+
+        runner.commit_storage(s3)
+        listed = {
+            o.get("Key"): o.get("Size")
+            for o in s3.list_objects_v2(Bucket=bucket).get("Contents", [])
+        }
+        for k, v in values.items():
+            assert listed[k] == len(v)
+        versions = {
+            o.get("Key"): o.get("Size")
+            for o in s3.list_object_versions(Bucket=bucket).get("Versions", [])
+            if o.get("IsLatest")
+        }
+        for k, v in values.items():
+            assert versions[k] == len(v)
+
+        # Growing past / shrinking below the threshold
+        values["one"] = os.urandom(inline_max + 1)
+        values["large"] = b"small"
+        for k in ("one", "large"):
+            assert r.set(k, values[k])
+        for k, v in values.items():
+            check(k, v)
+        assert r.set("gd", b"getdel")
+        assert r.getdel("gd") == b"getdel"
+        assert r.get("gd") is None
+
+        # Copy of an inline object (data copied to the data file of the target)
+        s3.copy_object(
+            Bucket=bucket, Key="copy", CopySource={"Bucket": bucket, "Key": "max"}
+        )
+        assert s3.get_object(Bucket=bucket, Key="copy")["Body"].read() == values["max"]
+        assert r.get("copy") == values["max"]
+
+        # List elements
+        elems = [b"a", os.urandom(inline_max), os.urandom(inline_max + 50)]
+        assert r.rpush("list", *elems) == len(elems)
+        assert r.lrange("list", 0, -1) == elems
+        assert r.lpop("list") == elems[0]
+
+        runner.commit_storage(s3)
+        runner.restart()
+        r = runner.get_redis_client()
+        s3 = runner.get_s3_client()
+        for k, v in values.items():
+            check(k, v)
+        assert r.lrange("list", 0, -1) == elems[1:]
+    finally:
+        runner.stop(cleanup=True, kill=False)

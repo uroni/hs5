@@ -5,6 +5,7 @@
 #include "ObjectReader.h"
 #include "Buckets.h"
 #include "s3handler.h"
+#include <cstring>
 
 ObjectReader::ObjectReader(SingleFileStorage& sfs, const std::string& bucket, const std::string& key, const int64_t version,
                            const VersionSelect versionSelect, const unsigned int readFlags, const unsigned int prepareFlags)
@@ -103,6 +104,17 @@ void ObjectReader::Close()
 
 void ObjectReader::Read(char* buffer, int64_t bsize, int64_t offset)
 {
+    if (objMetadata && objMetadata->inlineData)
+    {
+        const auto& data = *objMetadata->inlineData;
+        if (offset < 0 || bsize < 0 || offset > fsize || bsize > fsize - offset)
+            throw ObjectReadError("Could not read " + std::to_string(bsize) + " bytes at " + std::to_string(offset) + " from file: " + name);
+        if (bsize > 0)
+            std::memcpy(buffer, data.data() + offset, static_cast<size_t>(bsize));
+        pos = offset + bsize;
+        return;
+    }
+
     if (multiPartDownloadData)
     {
         const auto rc = S3Handler::seekMultipartExt(sfs, offset, bucketId, *multiPartDownloadData, extents);

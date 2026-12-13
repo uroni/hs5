@@ -208,10 +208,12 @@ public:
     // Reads newest version (string value) with one lookup
     ReadRes getString(const std::string& key, const ReadMode mode);
     ReadRes readFromReader(std::shared_ptr<ObjectReader> reader, const std::string& key, const ReadMode mode);
-    // Writes value to the data file (unless it was streamed already) and sets the object metadata.
-    // protocolData: Inline data of small collections (ObjMetadata::protocolData)
+    // Writes value to the data file (unless it was streamed already or is stored inline) and sets the object metadata.
+    // protocolData: ObjMetadata::protocolData (small collections, AMQP message meta). Values (not streamed) up to
+    // inlineMax bytes (inline_data_max if negative) are stored inline in the object metadata (ObjMetadata::inlineData)
     int prepareValue(const int64_t bucketId, const std::string& key, const ValueArg& value, const ContentType& contentType,
-                     const std::optional<ExpiryInfo>& expiry, PreparedValue& prepared, const std::string* protocolData = nullptr);
+                     const std::optional<ExpiryInfo>& expiry, PreparedValue& prepared, const std::string* protocolData = nullptr,
+                     const int64_t inlineMax = -1);
     int deleteVersion(const int64_t bucketId, const std::string& key, const int64_t version, const bool requireExisting, bool& deleted);
     // Writes value as unversioned object (version 0) and deletes all other versions. Does not commit
     int setValue(const int64_t bucketId, const std::string& key, const ValueArg& value, const std::optional<ExpiryInfo>& expiry);

@@ -6,6 +6,8 @@
 #include "s3handler.h"
 #include "utils.h"
 
+DEFINE_int64(inline_data_max, 1365, "Max size of objects (Redis values, AMQP message bodies) stored inline in the object metadata instead of the data file (0 to disable)");
+
 int64_t ObjMetadata::flags() const
 {
     int64_t f = 0;
@@ -29,6 +31,8 @@ int64_t ObjMetadata::flags() const
         f |= metadata_flag_with_legal_hold;
     if (protocolData.has_value())
         f |= metadata_flag_with_protocol_data;
+    if (inlineData.has_value())
+        f |= metadata_flag_with_inline_data;
     return f;
 }
 
@@ -63,6 +67,8 @@ void ObjMetadata::serialize(CWData& wdata) const
     }
     if (protocolData.has_value())
         wdata.addString2(*protocolData);
+    if (inlineData.has_value())
+        wdata.addString2(*inlineData);
 }
 
 bool ObjMetadata::deserialize(CRData& rdata, const int64_t flags)
@@ -150,6 +156,13 @@ bool ObjMetadata::deserialize(CRData& rdata, const int64_t flags)
         if (!rdata.getStr2(&val))
             return false;
         protocolData = std::move(val);
+    }
+    if (flags & metadata_flag_with_inline_data)
+    {
+        std::string val;
+        if (!rdata.getStr2(&val))
+            return false;
+        inlineData = std::move(val);
     }
     return true;
 }

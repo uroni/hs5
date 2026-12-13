@@ -6,7 +6,10 @@
 #include <chrono>
 #include <memory>
 #include <optional>
+#include <gflags/gflags.h>
 #include <string>
+
+DECLARE_int64(inline_data_max);
 
 const uint32_t lockinfo_flag_lock_mode_compliance = 1 << 0;
 const uint32_t lockinfo_flag_retain_until = 1 << 1;
@@ -90,6 +93,9 @@ public:
     // Protocol specific data of the object: serialized small Redis hash/set/sorted set (stored inline instead of as
     // object data, see RedisServer) or AMQP message meta (see AmqpServer)
     std::optional<std::string> protocolData;
+    // Object data, if stored inline instead of in the data file (small objects, see inline_data_max). The object then
+    // has no extents. Serialized last (see AmqpServer::prepareLinkedPublish)
+    std::optional<std::string> inlineData;
 
     static std::unique_ptr<ObjMetadata> fromHeaders(proxygen::HTTPMessage& headers, bool& invalid);
 

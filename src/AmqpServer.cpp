@@ -20,7 +20,6 @@ DEFINE_int64(amqp_max_message_size, 128 * 1024 * 1024, "Max size of AMQP message
 DEFINE_int32(amqp_frame_max, 131072, "Max AMQP frame size offered to clients");
 DEFINE_int32(amqp_heartbeat, 60, "AMQP heartbeat interval offered to clients (seconds, 0 to disable)");
 DEFINE_int64(amqp_memory_message_max, 64 * 1024, "Max body size of AMQP messages kept in memory (delivered without reading them from storage, 0 to disable)");
-DEFINE_int64(amqp_inline_message_max, 1365, "Max body size of AMQP messages stored inline in the message metadata instead of the data file (0 to disable)");
 DEFINE_int64(amqp_memory_max_mb, 256, "Max memory used by AMQP messages kept in memory (MiB)");
 DEFINE_int64(amqp_flow_storage_queue_high, 0, "Stop reading from AMQP publishers (without consumers) while more storage modifications are queued (0 to disable; the storage throttles writers itself, and this reduced throughput with WAL)");
 DEFINE_int64(amqp_flow_storage_queue_low, 250, "Resume reading from blocked AMQP publishers once the queued storage modifications are below this");
@@ -892,8 +891,7 @@ namespace
         return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     }
 
-    // Inline metadata of a stored message without the body: format version, exchange, routing key, properties, publish
-    // time. Stored with the body appended (see withBody)
+    // Inline metadata of a stored message: format version, exchange, routing key, properties, publish time
     std::string serializeMessageMeta(const std::string& exchange, const std::string& routingKey, const std::string& props, const int64_t publishMs)
     {
         CWData data;
@@ -905,30 +903,12 @@ namespace
         return std::string(data.getDataPtr(), data.getDataSize());
     }
 
-    // Message meta (from serializeMessageMeta) as stored: with the body (if stored inline, empty if stored as object
-    // data)
-    std::string withBody(const std::string& meta, const std::string_view inlineBody)
-    {
-        CWData data;
-        data.addVarInt(static_cast<int64_t>(inlineBody.size()));
-        data.addBuffer(inlineBody.data(), inlineBody.size());
-        return meta + std::string(data.getDataPtr(), data.getDataSize());
-    }
-
-    // Store the body inline in the message meta (small messages) instead of as object data
-    bool storeInline(const ValueArg& value)
-    {
-        return !value.streamed && static_cast<int64_t>(value.data.size()) <= FLAGS_amqp_inline_message_max;
-    }
-
     struct MessageMeta
     {
         std::string exchange;
         std::string routingKey;
         std::string props;
         int64_t publishMs = 0;
-        // Body if stored inline (the message has no object data)
-        std::string body;
     };
 
     bool parseMessageMeta(const std::string& str, MessageMeta& meta)
@@ -936,7 +916,7 @@ namespace
         CRData data(str.data(), str.size());
         int64_t format;
         return data.getVarInt(&format) && format == 1 && data.getStr2(&meta.exchange) && data.getStr2(&meta.routingKey) &&
-               data.getStr2(&meta.props) && data.getVarInt(&meta.publishMs) && data.getStr2(&meta.body);
+               data.getStr2(&meta.props) && data.getVarInt(&meta.publishMs);
     }
 
     std::string serializeExchange(const AmqpServer::Exchange& ex)
@@ -2623,8 +2603,6 @@ private:
         std::shared_ptr<const AmqpServer::MemoryMessage> memory;
         int64_t size = 0;
         MessageMeta meta;
-        // Body inline in meta (no object data)
-        bool inlineBody = false;
     };
 
     // Opens a message (from memory if it is kept there and allowMemory, else from storage). Returns false if it was
@@ -2646,11 +2624,6 @@ private:
             const auto objMetadata = out.reader->GetObjMetadata();
             if (objMetadata == nullptr || !objMetadata->protocolData || !parseMessageMeta(*objMetadata->protocolData, out.meta))
                 out.meta = MessageMeta();
-            if (out.size == 0)
-            {
-                out.inlineBody = true;
-                out.size = static_cast<int64_t>(out.meta.body.size());
-            }
             return true;
         }
         catch (const ObjectReadError& e)
@@ -2666,8 +2639,6 @@ private:
     {
         if (m.memory)
             return m.memory->body;
-        if (m.inlineBody)
-            return m.meta.body;
         try
         {
             std::string body(static_cast<size_t>(m.size), '\0');
@@ -2689,13 +2660,13 @@ private:
             return;
         if (m.reader)
         {
-            server.deadLetter(queue, m.meta.exchange, m.meta.routingKey, m.meta.props, *m.reader, m.inlineBody ? &m.meta.body : nullptr, reason);
+            server.deadLetter(queue, m.meta.exchange, m.meta.routingKey, m.meta.props, *m.reader, reason);
             return;
         }
         // In memory: the dead letter path copies from storage
         OpenMessage stored;
         if (openMessage(queue, msg, stored, false))
-            server.deadLetter(queue, stored.meta.exchange, stored.meta.routingKey, stored.meta.props, *stored.reader, stored.inlineBody ? &stored.meta.body : nullptr, reason);
+            server.deadLetter(queue, stored.meta.exchange, stored.meta.routingKey, stored.meta.props, *stored.reader, reason);
     }
 
     void deadLetter(const std::shared_ptr<Queue>& queue, const Msg& msg, const std::string& reason)
@@ -2723,9 +2694,9 @@ private:
     {
         auto out = std::move(methodFrameData);
         out += contentHeaderFrame(channelId, m.meta.props, static_cast<uint64_t>(m.size));
-        if (m.memory || m.inlineBody)
+        if (m.memory)
         {
-            out += bodyFrames(channelId, m.memory ? m.memory->body : m.meta.body, frameMax);
+            out += bodyFrames(channelId, m.memory->body, frameMax);
             send(std::move(out));
             return true;
         }
@@ -3710,7 +3681,7 @@ std::optional<AmqpServer::Error> AmqpServer::route(const std::string& vhost, con
 }
 
 void AmqpServer::deadLetter(const std::shared_ptr<Queue>& queue, const std::string& exchange, const std::string& routingKey, const std::string& props,
-                            ObjectReader& reader, const std::string* inlineBody, const std::string& reason)
+                            ObjectReader& reader, const std::string& reason)
 {
     if (!queue->deadLetterExchange)
         return;
@@ -3783,14 +3754,10 @@ void AmqpServer::deadLetter(const std::shared_ptr<Queue>& queue, const std::stri
 
     try
     {
-        const auto size = inlineBody ? static_cast<int64_t>(inlineBody->size()) : reader.FileSize();
+        const auto size = reader.FileSize();
         std::string body;
         std::vector<std::shared_ptr<StreamedValue>> streams;
-        if (inlineBody)
-        {
-            body = *inlineBody;
-        }
-        else if (static_cast<uint64_t>(size) < inStreamThreshold)
+        if (static_cast<uint64_t>(size) < inStreamThreshold)
         {
             body.resize(static_cast<size_t>(size));
             if (size > 0)
@@ -3890,11 +3857,12 @@ std::unique_ptr<SingleFileStorage::SFragInfo> AmqpServer::prepareLinkedPublish(c
         basic.headers = std::move(headers);
     }
     // Like published to the default exchange
-    // Body always inline (independent of amqp_inline_message_max, server messages are small)
-    const auto meta = withBody(serializeMessageMeta("", queue->name, serializeBasicProps(basic), nowMs()), body);
+    const auto meta = serializeMessageMeta("", queue->name, serializeBasicProps(basic), nowMs());
 
+    // Body always inline (independent of inline_data_max, server messages are small)
     KeyStore::PreparedValue prepared(store.sfs);
-    const auto rc = store.prepareValue(bucketId, queue->key, ValueArg(), listContentType(), std::nullopt, prepared, &meta);
+    const auto rc = store.prepareValue(bucketId, queue->key, ValueArg{ .data = body }, listContentType(), std::nullopt, prepared, &meta,
+                                       std::numeric_limits<int64_t>::max());
     if (rc != 0)
     {
         XLOGF(WARN, "Error storing AMQP message for queue {}: {}", queue->name, rc);
@@ -3911,7 +3879,7 @@ std::unique_ptr<SingleFileStorage::SFragInfo> AmqpServer::prepareLinkedPublish(c
     frag->md5sum = std::move(prepared.metadata);
     if (versionPos)
     {
-        // Without data. The meta is the last metadata field and ends with the body
+        // Without data. The body is the last metadata field (ObjMetadata::inlineData)
         assert(extents.empty() && *versionPos + 16 <= body.size());
         assert(frag->md5sum.size() >= body.size() && std::string_view(frag->md5sum).substr(frag->md5sum.size() - body.size()) == body);
         frag->action = SingleFileStorage::FragAction::AddWithVersion;
@@ -3975,7 +3943,7 @@ int AmqpServer::storeMessage(const std::shared_ptr<Queue>& queue, const ValueArg
     if (!memory && !value.streamed && static_cast<int64_t>(value.data.size()) <= FLAGS_amqp_memory_message_max &&
         memoryMessageBytes.load(std::memory_order_relaxed) + static_cast<int64_t>(value.data.size() + meta.size()) <= FLAGS_amqp_memory_max_mb * 1024 * 1024)
     {
-        memory = std::make_shared<const MemoryMessage>(std::string(value.data), withBody(meta, {}), memoryMessageBytes);
+        memory = std::make_shared<const MemoryMessage>(std::string(value.data), meta, memoryMessageBytes);
     }
 
     std::optional<int64_t> ttl = queue->messageTtlMs;
@@ -3983,11 +3951,8 @@ int AmqpServer::storeMessage(const std::shared_ptr<Queue>& queue, const ValueArg
         ttl = expirationMs;
     const int64_t expiresAt = ttl ? nowMs() + *ttl : 0;
 
-    const bool inlineBody = storeInline(value);
-    const auto storedMeta = withBody(meta, inlineBody ? value.data : std::string_view());
-
     KeyStore::PreparedValue prepared(store.sfs);
-    auto rc = store.prepareValue(bucketId, queue->key, inlineBody ? ValueArg() : value, listContentType(), std::nullopt, prepared, &storedMeta);
+    auto rc = store.prepareValue(bucketId, queue->key, value, listContentType(), std::nullopt, prepared, &meta);
     if (rc != 0)
         return rc;
     const auto version = queue->nextVersion.fetch_add(1, std::memory_order_relaxed);
@@ -4143,7 +4108,7 @@ void AmqpServer::expireMessages()
                     MessageMeta meta;
                     const auto objMetadata = reader.GetObjMetadata();
                     if (objMetadata != nullptr && objMetadata->protocolData && parseMessageMeta(*objMetadata->protocolData, meta))
-                        deadLetter(q, meta.exchange, meta.routingKey, meta.props, reader, reader.FileSize() == 0 ? &meta.body : nullptr, "expired");
+                        deadLetter(q, meta.exchange, meta.routingKey, meta.props, reader, "expired");
                 }
                 catch (const ObjectReadError& e)
                 {
