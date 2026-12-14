@@ -366,7 +366,15 @@ def test_kill_during_staged_puts(hs5_data_sync_delay: Hs5Runner):
     for t in threads:
         t.start()
 
-    time.sleep(DELAY_S * 4.5)
+    # A PUT waits for up to two data syncs, so wait for the DELETEs instead of a fixed time
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        with acked_lock:
+            if len(deleted) >= 2:
+                break
+        time.sleep(0.05)
+    # Kill while PUTs wait for the data sync
+    time.sleep(DELAY_S * 0.5)
     stop.set()
     # Kills the server with PUTs waiting for the data sync
     hs5.restart()
