@@ -92,6 +92,7 @@ class Hs5Runner:
         extra_args: list[str] = [],
         with_redis: bool = False,
         with_amqp: bool = False,
+        wal_write_data: Optional[int] = None,
     ) -> None:
         self._port = get_next_port(testrun_uid)
         self._redis_port = get_next_port(testrun_uid) if with_redis else None
@@ -131,7 +132,10 @@ class Hs5Runner:
             self.args.append("--index_wal_path")
             self.args.append(".")
 
-        if os.environ.get("ENABLE_WAL_WRITE_DATA") == "1" or wal_perf:
+        if wal_write_data is not None:
+            self.args.append("--wal_write_data")
+            self.args.append(str(wal_write_data))
+        elif os.environ.get("ENABLE_WAL_WRITE_DATA") == "1" or wal_perf:
             self.args.append("--wal_write_data")
             wal_thres = os.environ.get("WAL_WRITE_DATA_THRESHOLD")
             self.args.append("6000" if wal_thres is None else wal_thres)
@@ -633,6 +637,7 @@ def hs5_data_sync_delay(tmpdir: Path, testrun_uid: str):
         loc,
         data_file_size_limit_mb=100,
         testrun_uid=testrun_uid,
+        wal_write_data=6000,
         extra_args=[
             "--index_wal_path",
             ".",

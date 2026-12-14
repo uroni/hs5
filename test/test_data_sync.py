@@ -14,7 +14,7 @@ from mypy_boto3_s3 import S3Client
 from hs5_fixture import DATA_SYNC_DELAY_MS, Hs5Runner, hs5_data_sync_delay
 
 DELAY_S = DATA_SYNC_DELAY_MS / 1000
-# Larger than WAL data threshold (ENABLE_WAL_WRITE_DATA), so the data is in the data file
+# Larger than the WAL data threshold of the fixture, so the data is in the data file
 OBJ_SIZE = 64 * 1024
 
 P = ParamSpec("P")
