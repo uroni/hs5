@@ -5493,7 +5493,7 @@ S3Handler::UploadIdDec S3Handler::decryptUploadId(const std::string& encdata)
 
     try
     {
-        return UploadIdDec{ sfs().decrypt_id(encdata.substr(0, noncePos)),
+        return UploadIdDec{ _sfs.decrypt_id(encdata.substr(0, noncePos)),
                             folly::base64URLDecode(std::string_view(encdata).substr(noncePos)) };
     }
     catch (folly::base64_decode_error&)
