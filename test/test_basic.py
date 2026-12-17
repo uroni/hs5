@@ -699,6 +699,38 @@ def test_get_conditional_status(hs5: Hs5Runner):
         # If-Match false takes precedence over If-Modified-Since
         assert status(method, IfMatch='"other"', IfModifiedSince=before) == 412
         assert status(method, IfMatch='"other"', IfNoneMatch=etag) == 412
+        # If-None-Match uses the weak comparison (RFC 9110 13.1.2), e.g. a
+        # gzip-enabled reverse proxy turns the ETag into W/"..."
+        assert status(method, IfNoneMatch="W/" + etag) == 304
+        assert status(method, IfNoneMatch='W/"other"') == 200
+        assert status(method, IfNoneMatch=f'"other", W/{etag}') == 304
+        assert status(method, IfNoneMatch=f'W/"other", {etag}') == 304
+        assert status(method, IfNoneMatch='"other", W/"other2"') == 200
+        # If-Match uses the strong comparison: a weak ETag never matches
+        assert status(method, IfMatch="W/" + etag) == 412
+        assert status(method, IfMatch=f'"other", {etag}') == 200
+        assert status(method, IfMatch=f'"other", W/{etag}') == 412
+
+
+def test_static_file_if_none_match(hs5: Hs5Runner):
+    url = hs5.get_url() + "/index.html"
+    resp = requests.get(url)
+    assert resp.status_code == 200
+    # Same validator for gzip and identity coding, so it must be weak (RFC 9110 8.8.1)
+    weak_etag = resp.headers["ETag"]
+    assert weak_etag.startswith('W/"')
+    etag = weak_etag[2:]
+
+    def status(inm: str) -> int:
+        return requests.get(url, headers={"If-None-Match": inm}).status_code
+
+    assert status(weak_etag) == 304
+    assert status(etag) == 304
+    assert status("*") == 304
+    assert status(f'"other", {etag}') == 304
+    assert status(f'"other",{weak_etag}') == 304
+    assert status('"other"') == 200
+    assert status('W/"other"') == 200
 
 
 def test_conditional_unquoted_etag(hs5: Hs5Runner):

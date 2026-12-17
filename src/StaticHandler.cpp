@@ -4,6 +4,7 @@
  */
 #include "StaticHandler.h"
 #include "../wwwgen/www_files.h"
+#include "EtagMatch.h"
 #include <folly/FileUtil.h>
 #include <folly/executors/GlobalExecutor.h>
 #include <folly/io/async/EventBaseManager.h>
@@ -56,7 +57,7 @@ void StaticHandler::onRequest(std::unique_ptr<HTTPMessage> headers) noexcept
 
     const auto ifNoneMatch = headers->getHeaders().getSingleOrEmpty(HTTP_HEADER_IF_NONE_MATCH);
 
-    if (ifNoneMatch == etag)
+    if (!ifNoneMatch.empty() && etagListMatches(etag, ifNoneMatch, true))
     {
         ResponseBuilder(downstream_)
             .status(304, "Not modified")
@@ -68,7 +69,7 @@ void StaticHandler::onRequest(std::unique_ptr<HTTPMessage> headers) noexcept
 
     ResponseBuilder resp(downstream_);
     resp.status(200, "Ok")
-        .header(HTTP_HEADER_ETAG, etag)
+        .header(HTTP_HEADER_ETAG, "W/" + etag)
         .header(HTTP_HEADER_CONTENT_TYPE, itFile->second.contentType);
 
     if (itFile->second.immutable)

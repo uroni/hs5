@@ -7,6 +7,7 @@
 #include "ApiHandler.h"
 #include "Auth.h"
 #include "Buckets.h"
+#include "EtagMatch.h"
 #include "ObjectReader.h"
 #include "PayloadHash.h"
 #include "SingleFileStorage.h"
@@ -10006,24 +10007,6 @@ void S3Handler::stopChecks()
     sfs().empty_queue(false);
 }
 
-static std::string_view unquoteEtag(std::string_view etag)
-{
-    if (etag.size() >= 2 && etag.front() == '"' && etag.back() == '"')
-        return etag.substr(1, etag.size() - 2);
-    return etag;
-}
-
-// Compare an ETag condition with an object ETag. Accepts the condition with or without quotes.
-static bool etagMatches(const std::string& etag, const std::string& cond)
-{
-    const auto trimmed = folly::trimWhitespace(cond);
-    if (trimmed == "*")
-        return true;
-    const auto condView = unquoteEtag(std::string_view(trimmed.data(), trimmed.size()));
-    const auto etagView = unquoteEtag(etag);
-    return !etagView.empty() && etagView == condView;
-}
-
 int S3Handler::contentTypeIdFromMetadata(const std::string& md5sum)
 {
     int64_t totalLen = 0;
@@ -10096,7 +10079,7 @@ void S3Handler::onMatchCallback(SingleFileStorage::MatchInfo& matchInfo, const S
         matchInfo.match = false;
         for (const auto ifMatch : matchInfo.ifMatch)
         {
-            if (etagMatches(etag, ifMatch))
+            if (etagMatches(etag, ifMatch, false))
             {
                 matchInfo.match = true;
                 break;
@@ -10115,7 +10098,7 @@ void S3Handler::onMatchCallback(SingleFileStorage::MatchInfo& matchInfo, const S
         {
             for (const auto ifNoneMatch : matchInfo.ifNoneMatch)
             {
-                if (etagMatches(etag, ifNoneMatch))
+                if (etagMatches(etag, ifNoneMatch, true))
                 {
                     matchInfo.match = false;
                     matchInfo.notModified = true;
