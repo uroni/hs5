@@ -192,3 +192,64 @@ def test_reset_during_api_request(hs5_api_request_delay: Hs5Runner):
     response = requests.post(hs5.get_api_url() + "sessionCheck", json={})
     # Server still handles API requests (sessionCheck without session)
     assert response.status_code == 401
+
+
+def test_interrupted_part_reupload(hs5: Hs5Runner):
+    """A finished part stays valid when a later re-upload of the same part number is cut off"""
+    s3_client = hs5.get_s3_client()
+    bucket = hs5.testbucketname()
+    key = "interrupted_part_reupload"
+    part_len = 5 * 1024 * 1024
+    part1 = os.urandom(part_len)
+    part2 = os.urandom(1024)
+
+    upload_id = s3_client.create_multipart_upload(Bucket=bucket, Key=key)["UploadId"]
+    etag1 = s3_client.upload_part(
+        Bucket=bucket, Key=key, UploadId=upload_id, PartNumber=1, Body=part1
+    )["ETag"]
+    etag2 = s3_client.upload_part(
+        Bucket=bucket, Key=key, UploadId=upload_id, PartNumber=2, Body=part2
+    )["ETag"]
+
+    url = urlsplit(
+        s3_client.generate_presigned_url(
+            "upload_part",
+            Params={
+                "Bucket": bucket,
+                "Key": key,
+                "UploadId": upload_id,
+                "PartNumber": 1,
+            },
+            ExpiresIn=600,
+        )
+    )
+    assert url.hostname is not None
+    conn = http.client.HTTPConnection(url.hostname, url.port, timeout=30)
+    conn.putrequest("PUT", f"{url.path}?{url.query}", skip_accept_encoding=True)
+    conn.putheader("Content-Length", str(part_len))
+    conn.endheaders()
+    conn.send(os.urandom(part_len // 2))
+    time.sleep(1)
+    conn.sock.shutdown(socket.SHUT_RDWR)
+    conn.close()
+    time.sleep(1)
+
+    parts = s3_client.list_parts(Bucket=bucket, Key=key, UploadId=upload_id)["Parts"]
+    assert [(p.get("PartNumber"), p.get("ETag"), p.get("Size")) for p in parts] == [
+        (1, etag1, part_len),
+        (2, etag2, len(part2)),
+    ]
+
+    s3_client.complete_multipart_upload(
+        Bucket=bucket,
+        Key=key,
+        UploadId=upload_id,
+        MultipartUpload={
+            "Parts": [
+                {"PartNumber": 1, "ETag": etag1},
+                {"PartNumber": 2, "ETag": etag2},
+            ]
+        },
+    )
+    obj = s3_client.get_object(Bucket=bucket, Key=key)
+    assert obj["Body"].read() == part1 + part2
