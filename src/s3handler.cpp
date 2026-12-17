@@ -926,6 +926,25 @@ std::optional<std::string> checkSigImpl(
     if (!hasHost)
         return std::nullopt;
 
+    {
+        // Like S3, all x-amz-* headers must be signed. Otherwise e.g. the holder of a
+        // presigned URL (or a replayed request) could add object lock or copy source headers.
+        bool hasUnsignedAmzHeader = false;
+        headers.getHeaders().forEach([&](const std::string& header, const std::string&)
+                                     {
+            if (hasUnsignedAmzHeader || strncasecmp(header.c_str(), "x-amz-", 6) != 0)
+                return;
+            if (std::none_of(signedHeadersVec.begin(), signedHeadersVec.end(), [&](folly::StringPiece signedHeader)
+                             { return proxygen::caseInsensitiveEqual(signedHeader, header); }))
+            {
+                XLOGF(INFO, "Request has unsigned header {}", header);
+                hasUnsignedAmzHeader = true;
+            } });
+
+        if (hasUnsignedAmzHeader)
+            return std::nullopt;
+    }
+
     std::vector<std::string> encodedParams;
     encodedParams.reserve(unescapedParams.size());
     size_t paramsStrLen = 0;

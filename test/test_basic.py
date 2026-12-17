@@ -13,7 +13,10 @@ from typing import AnyStr, Optional, Union
 from unittest.mock import patch
 from uuid import uuid4
 import boto3
+import botocore.auth
 import botocore.config
+from botocore.awsrequest import AWSRequest
+from botocore.credentials import Credentials
 from botocore.exceptions import ClientError
 import os
 from hs5_api.models.set_bucket_public_params import SetBucketPublicParams
@@ -2617,6 +2620,228 @@ def test_upload_presigned_multipart(tmp_path: Path, hs5: Hs5Runner, sig_v2: bool
     dl_path = tmp_path / "download.txt"
     s3_client.download_file(hs5.testbucketname(), "upload.txt", str(dl_path))
     assert filecmp.cmp(tmp_path / "upload.txt", dl_path)
+
+
+def _put_raw(url: str, headers: list[tuple[str, str]], data: bytes) -> int:
+    """PUT with headers sent exactly as given (allows repeated headers)"""
+    u = urlsplit(url)
+    assert u.hostname is not None
+    conn = http.client.HTTPConnection(u.hostname, u.port, timeout=30)
+    try:
+        conn.putrequest("PUT", f"{u.path}?{u.query}", skip_accept_encoding=True)
+        for name, value in headers:
+            conn.putheader(name, value)
+        conn.putheader("Content-Length", str(len(data)))
+        conn.endheaders()
+        conn.send(data)
+        resp = conn.getresponse()
+        resp.read()
+        return resp.status
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("sig_v2", [True, False])
+def test_upload_presigned_copy_source_injection(hs5: Hs5Runner, sig_v2: bool):
+    """A presigned upload URL must not be turned into CopyObject/UploadPartCopy
+    by adding an unsigned x-amz-copy-source header"""
+    s3_client = hs5.get_s3_client(sig_v2=sig_v2)
+    bucket = hs5.testbucketname()
+    secret_src = f"/{bucket}/private/secret.csv"
+
+    secret = b"secret data " + os.urandom(64)
+    s3_client.put_object(Bucket=bucket, Key="private/secret.csv", Body=secret)
+
+    upload_data = b"attacker upload"
+
+    def assert_not_secret(key: str):
+        try:
+            obj = s3_client.get_object(Bucket=bucket, Key=key)
+        except ClientError as e:
+            assert e.response.get("Error", {}).get("Code") in ("NoSuchKey", "404")
+            return
+        assert obj["Body"].read() != secret
+
+    put_url = s3_client.generate_presigned_url(
+        "put_object", Params={"Bucket": bucket, "Key": "upload.bin"}, ExpiresIn=3600
+    )
+
+    for copy_source in (secret_src, secret_src[1:]):
+        status = _put_raw(put_url, [("x-amz-copy-source", copy_source)], upload_data)
+        assert status == 403, copy_source
+        assert_not_secret("upload.bin")
+
+    # Repeated header must not be interpreted as copy either
+    status = _put_raw(
+        put_url,
+        [("x-amz-copy-source", secret_src), ("x-amz-copy-source", secret_src)],
+        upload_data,
+    )
+    if status == 200:
+        obj = s3_client.get_object(Bucket=bucket, Key="upload.bin")
+        assert obj["Body"].read() == upload_data
+    else:
+        assert status in (400, 403)
+        assert_not_secret("upload.bin")
+
+    # Swift-style copy header is not supported -> plain upload
+    status = _put_raw(put_url, [("X-Copy-From", secret_src)], upload_data)
+    assert status == 200
+    obj = s3_client.get_object(Bucket=bucket, Key="upload.bin")
+    assert obj["Body"].read() == upload_data
+
+    # Presigned UploadPart must not become UploadPartCopy
+    upl = s3_client.create_multipart_upload(Bucket=bucket, Key="mpu.bin")
+    try:
+        part_url = s3_client.generate_presigned_url(
+            "upload_part",
+            Params={
+                "Bucket": bucket,
+                "Key": "mpu.bin",
+                "UploadId": upl["UploadId"],
+                "PartNumber": 1,
+            },
+            ExpiresIn=3600,
+        )
+        status = _put_raw(part_url, [("x-amz-copy-source", secret_src)], upload_data)
+        assert status == 403
+
+        parts = s3_client.list_parts(
+            Bucket=bucket, Key="mpu.bin", UploadId=upl["UploadId"]
+        )
+        assert not parts.get("Parts")
+    finally:
+        s3_client.abort_multipart_upload(
+            Bucket=bucket, Key="mpu.bin", UploadId=upl["UploadId"]
+        )
+
+    # Sanity: the presigned URLs work without injected headers
+    assert _put_raw(put_url, [], upload_data) == 200
+
+
+@pytest.mark.parametrize("sig_v2", [True, False])
+def test_upload_presigned_unsigned_amz_headers(hs5: Hs5Runner, sig_v2: bool):
+    """Like S3, presigned requests with unsigned x-amz-* headers are rejected"""
+    s3_client = hs5.get_s3_client(sig_v2=sig_v2)
+    bucket = hs5.testbucketname()
+    data = b"upload data"
+
+    put_url = s3_client.generate_presigned_url(
+        "put_object", Params={"Bucket": bucket, "Key": "upload.bin"}, ExpiresIn=3600
+    )
+
+    for hdr in (
+        ("x-amz-meta-foo", "bar"),
+        ("X-Amz-Object-Lock-Legal-Hold", "ON"),
+        ("x-amz-object-lock-mode", "COMPLIANCE"),
+        ("x-amz-tagging", "a=b"),
+    ):
+        assert _put_raw(put_url, [hdr], data) == 403, hdr
+
+    with pytest.raises(ClientError):
+        s3_client.head_object(Bucket=bucket, Key="upload.bin")
+
+    # x-amz-content-sha256 must be signed as well
+    assert (
+        _put_raw(put_url, [("x-amz-content-sha256", "UNSIGNED-PAYLOAD")], data) == 403
+    )
+
+    # Signed x-amz-* headers are accepted, additional unsigned ones are not
+    meta_url = s3_client.generate_presigned_url(
+        "put_object",
+        Params={"Bucket": bucket, "Key": "meta.bin", "Metadata": {"foo": "bar"}},
+        ExpiresIn=3600,
+    )
+    assert (
+        _put_raw(meta_url, [("x-amz-meta-foo", "bar"), ("x-amz-meta-other", "x")], data)
+        == 403
+    )
+    assert _put_raw(meta_url, [("x-amz-meta-foo", "bar")], data) == 200
+    obj_info = s3_client.head_object(Bucket=bucket, Key="meta.bin")
+    assert obj_info["Metadata"] == {"foo": "bar"}
+
+
+@pytest.mark.parametrize("sig_v2", [True, False])
+def test_unsigned_amz_header_after_signing(hs5: Hs5Runner, sig_v2: bool):
+    """Like S3, x-amz-* headers added after signing (e.g. to a replayed request)
+    are rejected for header-signed requests as well"""
+    s3_client = hs5.get_s3_client(sig_v2=sig_v2)
+    bucket = hs5.testbucketname()
+
+    s3_client.put_object(Bucket=bucket, Key="private/secret.csv", Body=b"secret")
+
+    extra_headers: dict[str, str] = {}
+
+    def add_headers(request, **kwargs):
+        for k, v in extra_headers.items():
+            request.headers[k] = v
+
+    s3_client.meta.events.register("before-send.s3.PutObject", add_headers)
+
+    for hdr in (
+        {"x-amz-copy-source": f"/{bucket}/private/secret.csv"},
+        {"x-amz-meta-foo": "bar"},
+        {"X-Amz-Object-Lock-Legal-Hold": "ON"},
+    ):
+        extra_headers.clear()
+        extra_headers.update(hdr)
+        with pytest.raises(ClientError) as e:
+            s3_client.put_object(Bucket=bucket, Key="upload.bin", Body=b"data")
+        status = e.value.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+        assert status == 403, hdr
+
+    with pytest.raises(ClientError):
+        s3_client.head_object(Bucket=bucket, Key="upload.bin")
+
+    extra_headers.clear()
+    s3_client.put_object(Bucket=bucket, Key="upload.bin", Body=b"data")
+    obj = s3_client.get_object(Bucket=bucket, Key="upload.bin")
+    assert obj["Body"].read() == b"data"
+
+
+class _S3SigV4AuthNoHost(botocore.auth.S3SigV4Auth):
+    def headers_to_sign(self, request: AWSRequest):
+        headers = super().headers_to_sign(request)
+        del headers["host"]
+        return headers
+
+
+class _S3SigV4QueryAuthNoHost(botocore.auth.S3SigV4QueryAuth):
+    def headers_to_sign(self, request: AWSRequest):
+        headers = super().headers_to_sign(request)
+        del headers["host"]
+        return headers
+
+
+@pytest.mark.parametrize("presigned", [True, False])
+def test_sigv4_host_must_be_signed(hs5: Hs5Runner, presigned: bool):
+    """SigV4 requests where host is not in SignedHeaders are rejected"""
+    s3_client = hs5.get_s3_client()
+    bucket = hs5.testbucketname()
+    s3_client.put_object(Bucket=bucket, Key="obj.bin", Body=b"data")
+
+    creds = Credentials("root", hs5.get_root_key())
+    region = s3_client.meta.region_name
+    url = f"{hs5.get_url()}/{bucket}/obj.bin"
+
+    def send(sign_host: bool) -> int:
+        auth: botocore.auth.SigV4Auth
+        if presigned:
+            query_cls = (
+                botocore.auth.S3SigV4QueryAuth if sign_host else _S3SigV4QueryAuthNoHost
+            )
+            auth = query_cls(creds, "s3", region, expires=3600)
+        else:
+            header_cls = botocore.auth.S3SigV4Auth if sign_host else _S3SigV4AuthNoHost
+            auth = header_cls(creds, "s3", region)
+
+        req = AWSRequest(method="GET", url=url)
+        auth.add_auth(req)
+        prepared = req.prepare()
+        return requests.get(prepared.url, headers=dict(prepared.headers)).status_code
+
+    assert send(sign_host=True) == 200
+    assert send(sign_host=False) == 403
 
 
 def test_create_bucket(hs5: Hs5Runner, tmp_path: Path):
