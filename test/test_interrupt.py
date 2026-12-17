@@ -126,6 +126,7 @@ def test_disconnect_during_put(hs5: Hs5Runner):
         )
         send_len = (8 + (i % 8) * 8) * 1024 * 1024
 
+        assert url.hostname is not None
         conn = http.client.HTTPConnection(url.hostname, url.port, timeout=30)
         conn.putrequest("PUT", f"{url.path}?{url.query}", skip_accept_encoding=True)
         conn.putheader("Content-Length", str(total_len))
