@@ -7,6 +7,30 @@ title: Changelog
 
 Release notes for all HS5 releases. Binaries are available on the [GitHub releases page](https://github.com/uroni/hs5/releases).
 
+## 1.9.0
+
+*Released 2026-12-30* · [GitHub release](https://github.com/uroni/hs5/releases/tag/1.9.0)
+
+{% raw %}
+### Changes
+
+ * Performance improvements:
+   * [Sync the data file in a separate thread with WAL, so commits of other modifications do not wait for it](https://github.com/uroni/hs5/commit/7c0b04d81184f65b6fbadb25701a6ef0bd036a9b)
+   * [Sync the data file on WAL commit only if objects with data were added](https://github.com/uroni/hs5/commit/3ce6dd00ca0a69f13c129ac81357055c6ee9fe3e)
+   * [Commit PUTs asynchronously instead of blocking a worker thread](https://github.com/uroni/hs5/commit/aa7f842b26785346a0c16fafac8fed7908990eca)
+   * Process small PUTs (up to INLINE_DATA_MAX bytes) in the HTTP thread ([preparation](https://github.com/uroni/hs5/commit/a1d9e32391cb9959e6fdff13cea4cd2f1f1748f7), [body](https://github.com/uroni/hs5/commit/f600e1d65572acaf0ac1c2b65822b1bea61cc567))
+   * [Read recently modified objects without waiting for the commit thread](https://github.com/uroni/hs5/commit/cb83d621a123ff0efda23d80780be66983749614)
+   * [Cache SigV4 signing key and speed up signature check](https://github.com/uroni/hs5/commit/3f9b7cb771ad7f6dda747edc047535e798974c13)
+   * [Speed up HMAC calculation](https://github.com/uroni/hs5/commit/ebcf1b221f2e9d6f3fc0b74106f3502f663e09ef) and [hash setup](https://github.com/uroni/hs5/commit/7e36b17859523343010261f4724fce4e323e9d49)
+   * [Speed up parsing of user metadata headers](https://github.com/uroni/hs5/commit/6320bee314a6b6e6b121da723645a74ea5be66d4)
+
+### Bug fixes
+
+ * [Fix data file possibly not being synced before a WAL commit if another commit ran while the data was being written (added objects could have lost data on an OS crash or power loss)](https://github.com/uroni/hs5/commit/fda253c42aa63e8ad4f2fb0f0f9ecff484d5b9f2)
+
+**Full Changelog**: https://github.com/uroni/hs5/compare/1.8.0...1.9.0
+{% endraw %}
+
 ## 1.8.0
 
 *Released 2026-12-13* · [GitHub release](https://github.com/uroni/hs5/releases/tag/1.8.0)
