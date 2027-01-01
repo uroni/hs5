@@ -437,7 +437,7 @@ namespace
             for (size_t i = first; i < res.items.size(); ++i)
             {
                 const auto& item = res.items[i];
-                if (!SingleFileStorage::writes_data(item.action))
+                if (!SingleFileStorage::writes_data(item.action) && item.action != SingleFileStorage::FragAction::FreeExtents)
                     continue;
                 if (item.offset >= 0 && item.len > 0)
                     ret.recovered_exts.emplace_back(item.offset, item.offset + div_up(item.len, block_size) * block_size);
@@ -1364,6 +1364,11 @@ SingleFileStorage::SingleFileStorage(SFSOptions options)
     if (data_file_max_size < data_file.size())
     {
         XLOG(INFO) << "Trimming " << folly::prettyPrint(data_file.size() - data_file_max_size, folly::PRETTY_BYTES_IEC) << " from data file during recovery";
+        data_file.truncate(data_file_max_size);
+    }
+    else if (startup_wal_items > 0 && data_file_max_size > data_file.size())
+    {
+        XLOG(INFO) << "Extending data file by " << folly::prettyPrint(data_file_max_size - data_file.size(), folly::PRETTY_BYTES_IEC) << " during recovery";
         data_file.truncate(data_file_max_size);
     }
 
@@ -9088,10 +9093,14 @@ void SingleFileStorage::operator()()
         {
             int64_t size = frag_info.offset + div_up(frag_info.len, block_size) * block_size;
 
-            if (size > curr_write_ext_start && size <= curr_write_ext_end)
-                curr_write_ext_start = size;
-            if (size > data_file_max_size)
-                data_file_max_size = size;
+            // Recovered allocation state already extended size earlier during startup
+            if (!from_startup_wal)
+            {
+                if (size > curr_write_ext_start && size <= curr_write_ext_end)
+                    curr_write_ext_start = size;
+                if (size > data_file_max_size)
+                    data_file_max_size = size;
+            }
 
             {
                 std::scoped_lock lock(reserved_extents_mutex);
@@ -9120,10 +9129,13 @@ void SingleFileStorage::operator()()
             {
                 size = ext.offset + div_up(ext.len, block_size) * block_size;
 
-                if (size > curr_write_ext_start && size <= curr_write_ext_end)
-                    curr_write_ext_start = size;
-                if (size > data_file_max_size)
-                    data_file_max_size = size;
+                if (!from_startup_wal)
+                {
+                    if (size > curr_write_ext_start && size <= curr_write_ext_end)
+                        curr_write_ext_start = size;
+                    if (size > data_file_max_size)
+                        data_file_max_size = size;
+                }
 
                 if (!add_freemap_ext(freespace_txn, ext.offset, ext.len, true, tid, &trim_queue))
                 {

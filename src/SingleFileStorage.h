@@ -790,7 +790,7 @@ public:
     // See wal_recovery (SingleFileStorage.cpp)
     struct WalRecovery
     {
-        // Extents (offset, end) of the data of items after the last commit marker
+        // Extents (offset, end) of the data of items, and freed by items, after the last commit marker
         std::vector<std::pair<int64_t, int64_t>> recovered_exts;
         // Write extents (offset, end) switched to after the last commit marker (in order)
         std::vector<std::pair<int64_t, int64_t>> write_extent_switches;

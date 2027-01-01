@@ -1,5 +1,6 @@
 import hashlib
 import os
+import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -391,3 +392,82 @@ def test_kill_during_staged_puts(hs5_data_sync_delay: Hs5Runner):
         assert hashlib.md5(body).hexdigest() == md5, key
     for key in deleted:
         assert not head_exists(s3_client, bucket, key), key
+
+
+def interrupted_put(hs5: Hs5Runner, size: int) -> None:
+    """Upload that is cut off after sending half of its data"""
+    url = hs5.get_s3_client().generate_presigned_url(
+        "put_object", Params={"Bucket": hs5.testbucketname(), "Key": "interrupted"}
+    )
+    path = url[len(hs5.get_url()) :]
+    with socket.create_connection(("127.0.0.1", hs5._port)) as sock:
+        sock.sendall(
+            f"PUT {path} HTTP/1.1\r\nHost: 127.0.0.1:{hs5._port}\r\n"
+            f"Content-Length: {size}\r\n\r\n".encode()
+        )
+        sock.sendall(os.urandom(size // 2))
+        time.sleep(0.3)
+    time.sleep(0.7)
+
+
+@pytest.mark.parametrize("reuse_free_space", [False, True])
+def test_kill_after_interrupted_put(
+    hs5_data_sync_delay: Hs5Runner, reuse_free_space: bool
+):
+    """The space of an interrupted upload is freed. After a crash before the next commit it must not be both free and
+    used for new objects (checked on startup)"""
+    hs5 = hs5_data_sync_delay
+    s3 = hs5.get_s3_client()
+    bucket = hs5.testbucketname()
+
+    data = os.urandom(3 * 1024 * 1024)
+    s3.put_object(Bucket=bucket, Key="a", Body=data)
+    if reuse_free_space:
+        # Larger than the allocation chunks (10MiB), so the following one gets a new extent
+        for _ in range(4):
+            interrupted_put(hs5, 9 * 1024 * 1024)
+    interrupted_put(hs5, 5 * 1024 * 1024)
+    hs5.restart()
+
+    objs = {f"b{i}": os.urandom(4 * 1024 * 1024) for i in range(6)}
+    for key, val in objs.items():
+        s3.put_object(Bucket=bucket, Key=key, Body=val)
+    hs5.restart()
+    for key, val in {"a": data, **objs}.items():
+        assert s3.get_object(Bucket=bucket, Key=key)["Body"].read() == val
+
+
+def test_kill_after_reusing_freed_space(hs5_data_sync_delay: Hs5Runner):
+    """Replaying the free of an interrupted upload must not skip the unused rest of its space, if the space is being
+    reused already (checked on startup)"""
+    hs5 = hs5_data_sync_delay
+    s3_client = hs5.get_s3_client()
+    bucket = hs5.testbucketname()
+    mib = 1024 * 1024
+    objs: dict[str, bytes] = {}
+
+    def put(key: str, size: int) -> None:
+        objs[key] = os.urandom(size)
+        s3_client.put_object(Bucket=bucket, Key=key, Body=objs[key])
+
+    put("a", 3 * mib)
+    # Uses up the rest of the first allocation chunk (10MiB)
+    interrupted_put(hs5, 7 * mib)
+    # Freed space can be reused after a commit
+    put("inline1", 10)
+    put("b", mib)
+    assert hs5.get_datafile_size() <= 10 * mib
+    hs5.restart()
+
+    # Commits the write position after the replay, which is used after the second kill
+    put("inline2", 10)
+    hs5.restart()
+    hs5.wait_for_used(4 * mib)
+
+    # Fits exactly into the rest of the freed space
+    for i in range(3):
+        put(f"c{i}", 2 * mib)
+    assert hs5.get_datafile_size() == 10 * mib
+
+    for key, val in objs.items():
+        assert s3_client.get_object(Bucket=bucket, Key=key)["Body"].read() == val
