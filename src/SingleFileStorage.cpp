@@ -9287,15 +9287,25 @@ bool SingleFileStorage::setup_compare_funcs(MDB_txn* txn, MDB_txn* freespace_txn
     return ret;
 }
 
+int64_t SingleFileStorage::get_current_write_extent_free_space()
+{
+    if (data_file_offset_end <= 0)
+        return 0;
+
+    const auto size = data_file.size();
+    if (data_file_offset_end <= div_up(size, block_size) * block_size)
+        return data_file_offset_end - data_file_offset;
+
+    // The data file can end within the write extent
+    return (std::max)(int64_t{ 0 }, size - data_file_offset);
+}
+
 int64_t SingleFileStorage::get_free_space_in_data_file()
 {
     int64_t curr_ext_add = 0;
     {
         std::scoped_lock lock(datafileoffset_mutex);
-        if (data_file_offset_end > 0 && data_file_offset_end <= div_up(data_file.size(), block_size) * block_size)
-        {
-            curr_ext_add = data_file_offset_end - data_file_offset;
-        }
+        curr_ext_add = get_current_write_extent_free_space();
     }
 
     std::scoped_lock lock(freespace_mutex);
@@ -9462,14 +9472,11 @@ int64_t SingleFileStorage::get_free_space_slow(bool verbose, int64_t& freespace_
     int64_t curr_ext_add = 0;
     {
         std::scoped_lock lock(datafileoffset_mutex);
-        if (data_file_offset_end > 0 && data_file_offset_end <= div_up(data_file.size(), block_size) * block_size)
-        {
-            curr_ext_add = data_file_offset_end - data_file_offset;
+        curr_ext_add = get_current_write_extent_free_space();
 
-            if (verbose)
-            {
-                XLOG(INFO) << "Curr ext add " << std::to_string(curr_ext_add) << " data_file_offset " << std::to_string(data_file_offset) << " data_file_offset_end " << std::to_string(data_file_offset_end);
-            }
+        if (verbose && curr_ext_add > 0)
+        {
+            XLOG(INFO) << "Curr ext add " << std::to_string(curr_ext_add) << " data_file_offset " << std::to_string(data_file_offset) << " data_file_offset_end " << std::to_string(data_file_offset_end);
         }
     }
 

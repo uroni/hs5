@@ -456,6 +456,8 @@ def test_kill_after_reusing_freed_space(hs5_data_sync_delay: Hs5Runner):
     # Freed space can be reused after a commit
     put("inline1", 10)
     put("b", mib)
+    # The data file ends within the reused space, as the end of the interrupted upload was not written
+    hs5.wait_for_used(4 * mib)
     assert hs5.get_datafile_size() <= 10 * mib
     hs5.restart()
 

@@ -804,6 +804,9 @@ private:
     // finish (reserved extents of the marker, allocations after it) unless recovered items use it
     void recover_allocation_state(const WalRecovery& recovery, const std::vector<SPunchItem>& reserved_extents);
 
+    // Unused space of the current write extent that is within the data file. Requires datafileoffset_mutex
+    int64_t get_current_write_extent_free_space();
+
     // Logs a switch of the write extent (data_file_offset/data_file_offset_end) to the WAL (if it logs metadata), so
     // recovery knows the write extent after the last commit marker. Requires datafileoffset_mutex to be locked
     bool log_write_extent();
