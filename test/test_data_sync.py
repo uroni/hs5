@@ -437,6 +437,25 @@ def test_kill_after_interrupted_put(
         assert s3.get_object(Bucket=bucket, Key=key)["Body"].read() == val
 
 
+def test_used_after_interrupted_put(hs5_data_sync_delay: Hs5Runner):
+    """The freed space of an interrupted upload is not subtracted from the used space of other objects, even though
+    the end of it was never written"""
+    hs5 = hs5_data_sync_delay
+    mib = 1024 * 1024
+    hs5.get_s3_client().put_object(
+        Bucket=hs5.testbucketname(), Key="a", Body=os.urandom(3 * mib)
+    )
+    interrupted_put(hs5, 5 * mib)
+    hs5.wait_for_used(3 * mib)
+    assert hs5.get_datafile_size() < 8 * mib
+
+    # Without crash recovery
+    hs5.stop(cleanup=False, kill=False)
+    hs5.start()
+    hs5._login_admin()
+    hs5.wait_for_used(3 * mib)
+
+
 def test_kill_after_reusing_freed_space(hs5_data_sync_delay: Hs5Runner):
     """Replaying the free of an interrupted upload must not skip the unused rest of its space, if the space is being
     reused already (checked on startup)"""

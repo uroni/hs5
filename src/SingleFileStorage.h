@@ -464,6 +464,9 @@ public:
 
     int64_t get_total_space();
 
+    /**
+     * Size of the data file including free space after the end of the file
+     */
     int64_t get_data_file_size();
 
     int64_t get_data_file_size_full();
@@ -1017,6 +1020,9 @@ private:
     // owned by the commit thread
     int64_t data_file_alloc_end = 0;
     int64_t data_file_free;
+    // End of the last space that was free (freespace_mutex). Can be after the end of the data file, if the end of an
+    // interrupted write was not written
+    int64_t data_file_free_end = 0;
     std::map<int64_t, int64_t> reserved_extents;
     std::mutex reserved_extents_mutex;
     MultiFile data_file;

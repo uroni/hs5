@@ -4362,6 +4362,7 @@ bool SingleFileStorage::add_freemap_ext(MDB_txn* txn, int64_t offset, int64_t le
     {
         std::scoped_lock lock2(freespace_mutex);
         data_file_free += len;
+        data_file_free_end = (std::max)(data_file_free_end, offset + len);
     }
 
     if (used_in_curr_trans)
@@ -9292,7 +9293,7 @@ int64_t SingleFileStorage::get_current_write_extent_free_space()
     if (data_file_offset_end <= 0)
         return 0;
 
-    const auto size = data_file.size();
+    const auto size = get_data_file_size();
     if (data_file_offset_end <= div_up(size, block_size) * block_size)
         return data_file_offset_end - data_file_offset;
 
@@ -9350,7 +9351,10 @@ int64_t SingleFileStorage::get_total_space()
 
 int64_t SingleFileStorage::get_data_file_size()
 {
-    return data_file.size();
+    const auto size = data_file.size();
+
+    std::scoped_lock lock(freespace_mutex);
+    return (std::max)(size, data_file_free_end);
 }
 
 int64_t SingleFileStorage::get_data_file_size_full()
@@ -10120,6 +10124,11 @@ bool SingleFileStorage::start_thread(int64_t transid)
     {
         std::scoped_lock lock(datafileoffset_mutex);
         data_file_alloc_end = (std::max)(data_file_max_size, data_file_offset_end);
+    }
+
+    {
+        std::scoped_lock lock(freespace_mutex);
+        data_file_free_end = data_file_max_size;
     }
 
     // Not with manual commit: Modifications are visible (read from the commit queue) before they are committed. Set
