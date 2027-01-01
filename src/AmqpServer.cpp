@@ -25,6 +25,7 @@ DEFINE_int64(amqp_flow_storage_queue_high, 0, "Stop reading from AMQP publishers
 DEFINE_int64(amqp_flow_storage_queue_low, 250, "Resume reading from blocked AMQP publishers once the queued storage modifications are below this");
 DEFINE_int64(amqp_flow_pending_input, 64 * 1024, "Max unprocessed input of AMQP connections recently blocked by flow control (bytes, 0: the normal limit). Less input waits in the server while consumers do not keep up");
 DEFINE_int64(amqp_flow_queue_backlog, 1000, "Stop reading from AMQP publishers (without consumers) to a queue with more ready messages while its consumers receive messages, until half of it (0 to disable)");
+DEFINE_int32(test_amqp_flow_pause_delay_ms, 0, "Sleep after not processing AMQP input because of flow control and before pausing reading (for testing)");
 
 namespace
 {
@@ -1490,7 +1491,8 @@ private:
     {
         if (closed)
             return;
-        if (!processing && !pending.empty() && !flowPaused())
+        const bool flowPause = flowPaused();
+        if (!processing && !pending.empty() && !flowPause)
         {
             processing = true;
             std::vector<Frame> frames(std::make_move_iterator(pending.begin()), std::make_move_iterator(pending.end()));
@@ -1513,16 +1515,17 @@ private:
                                                             }
                                                             self->processPending(); }); });
         }
-        updateReading();
+        if (flowPause && FLAGS_test_amqp_flow_pause_delay_ms > 0)
+            std::this_thread::sleep_for(std::chrono::milliseconds(FLAGS_test_amqp_flow_pause_delay_ms));
+        updateReading(flowPause);
     }
 
-    void updateReading() REQUIRES(evbThread)
+    void updateReading(const bool flowPause) REQUIRES(evbThread)
     {
         if (closed || !sock)
             return;
         // Flow control (see flowPaused): publishers are slowed down while consumers of a queue they publish to do not
         // keep up (or the storage is overloaded). Not connections with consumers, as their acks would be blocked
-        const bool flowPause = flowPaused();
         const auto now = std::chrono::steady_clock::now();
         if (flowPause)
         {

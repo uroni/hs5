@@ -416,6 +416,41 @@ def test_amqp_flow_control(tmp_path, testrun_uid: str):
         runner.stop(cleanup=True, kill=False)
 
 
+@pytest.mark.timeout(60)
+def test_amqp_flow_control_unblocked_while_pausing(tmp_path, testrun_uid: str):
+    """Publishers are unblocked between not processing their input and pausing reading. The input has to be processed
+    without the client sending more"""
+    runner = Hs5Runner(
+        tmp_path,
+        data_file_size_limit_mb=100,
+        testrun_uid=testrun_uid,
+        with_amqp=True,
+        extra_args=[
+            "--amqp_flow_storage_queue_high",
+            "1",
+            "--amqp_flow_storage_queue_low",
+            "1",
+            "--test_amqp_flow_pause_delay_ms",
+            "3",
+        ],
+    )
+    try:
+        conn = connect(runner)
+        ch = conn.channel()
+        ch.queue_declare("flow")
+        rounds = 20
+        n = 50
+        for r in range(rounds):
+            for i in range(n):
+                ch.basic_publish("", "flow", f"f{r}-{i}".encode())
+            # Waits for the reply, so nothing else is sent
+            res = ch.queue_declare("flow", passive=True)
+            assert res.method.message_count == (r + 1) * n
+        conn.close()
+    finally:
+        runner.stop(cleanup=True, kill=False)
+
+
 def test_amqp_ttl_and_expiry(hs5_amqp: Hs5Runner):
     conn = connect(hs5_amqp)
     ch = conn.channel()
