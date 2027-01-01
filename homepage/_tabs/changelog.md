@@ -7,6 +7,19 @@ title: Changelog
 
 Release notes for all HS5 releases. Binaries are available on the [GitHub releases page](https://github.com/uroni/hs5/releases).
 
+## 1.9.1
+
+*Released 2027-01-01* · [GitHub release](https://github.com/uroni/hs5/releases/tag/1.9.1)
+
+{% raw %}
+### Bug fixes
+
+ * [Reject requests with x-amz-* headers that are not signed, like S3 does. Previously e.g. the holder of a presigned upload URL could add headers such as x-amz-copy-source. Clients that add x-amz-* headers without signing them now get an error](https://github.com/uroni/hs5/commit/e1b3601ce6bec3552bf5091be04115c44c818c64)
+ * [Ignore the W/ prefix of ETags in If-None-Match (weak comparison), so conditional requests work if e.g. a proxy made the ETag weak](https://github.com/uroni/hs5/commit/0e57c4eefe5b3c16f325a448d66b0f039131c32e)
+
+**Full Changelog**: https://github.com/uroni/hs5/compare/1.9.0...1.9.1
+{% endraw %}
+
 ## 1.9.0
 
 *Released 2026-12-30* · [GitHub release](https://github.com/uroni/hs5/releases/tag/1.9.0)
